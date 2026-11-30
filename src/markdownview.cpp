@@ -280,6 +280,13 @@ void MarkdownView::rebuild() {
 // Margins add up in QTextDocument, so the numbers describe the half-gap each
 // element contributes and adjacent elements share the space between them.
 void MarkdownView::styleDocument() {
+    // Each format change invalidates the document layout, and the view has
+    // already been painted once by the time a file arrives, so on a large
+    // document every block would relayout the whole page again. One edit
+    // block defers the relayout until all of the styling is in place.
+    QTextCursor styleEdit(&m_document);
+    styleEdit.beginEditBlock();
+
     QList<QTextTable *> tables;
     appendTables(m_document.rootFrame(), tables);
 
@@ -397,6 +404,7 @@ void MarkdownView::styleDocument() {
         QTextCursor cursor(block);
         cursor.setBlockFormat(format);
     }
+    styleEdit.endEditBlock();
 }
 
 void MarkdownView::paint(QPainter *painter) {
