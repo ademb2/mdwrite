@@ -6,12 +6,14 @@
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQuickStyle>
+#include <QtQml>
 #include <QUrl>
 #include <QWindow>
 #include <QFile>
 
 #include "backend.h"
 #include "cli.h"
+#include "markdownview.h"
 #include "portalfilepicker.h"
 #include "systemtheme.h"
 #include "translator.h"
@@ -22,9 +24,9 @@ int main(int argc, char *argv[]) {
         return *exitCode;
 
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("omawrite"));
-    app.setDesktopFileName(QStringLiteral("omawrite"));
-    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("omawrite")));
+    app.setApplicationName(QStringLiteral("mdwrite"));
+    app.setDesktopFileName(QStringLiteral("mdwrite"));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("mdwrite")));
 
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"));
@@ -79,6 +81,7 @@ int main(int argc, char *argv[]) {
     });
 
     QQmlApplicationEngine engine;
+    registerMdwriteTypes();
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, &app,
                      [](const QList<QQmlError> &warnings) {
         for (const QQmlError &warning : warnings)
@@ -92,7 +95,7 @@ int main(int argc, char *argv[]) {
 
     engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
-        qCritical() << "Could not load the Omawrite interface; resource available:"
+        qCritical() << "Could not load the mdwrite interface; resource available:"
                     << QFile::exists(QStringLiteral(":/Main.qml"));
         return -1;
     }

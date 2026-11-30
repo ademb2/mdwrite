@@ -22,6 +22,7 @@
   "Could not write %1.": "Could not write %1.",
   "Decrease Text Size": "Decrease Text Size",
   "Default": "Default",
+  "Edit": "Edit",
   "File changed": "File changed",
   "File removed": "File removed",
   "Filter fonts": "Filter fonts",
@@ -64,6 +65,7 @@
   "Shortcuts": "Shortcuts",
   "Start writing": "Start writing",
   "Strikethrough": "Strikethrough",
+  "Switch Edit and View": "Switch Edit and View",
   "The desktop's file chooser (xdg-desktop-portal) is not available.": "The desktop's file chooser (xdg-desktop-portal) is not available.",
   "The file chooser failed: %1": "The file chooser failed: %1",
   "There is no document to print.": "There is no document to print.",
@@ -73,5 +75,6 @@
   "Undo": "Undo",
   "Unsaved changes": "Unsaved changes",
   "Untitled": "Untitled",
+  "View": "View",
   "Write": "Write"
 }

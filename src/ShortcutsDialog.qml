@@ -19,6 +19,7 @@ Dialog {
         { key: "Ctrl+S", desc: qsTr("Save") },
         { key: "Ctrl+Shift+S", desc: qsTr("Save As") },
         { key: "Ctrl+O", desc: qsTr("Open") },
+        { key: "Ctrl+E", desc: qsTr("Switch Edit and View") },
         { key: "Ctrl+N", desc: qsTr("New Window") },
         { key: "Ctrl+P", desc: qsTr("Print") },
         { key: "Ctrl+Z", desc: qsTr("Undo") },

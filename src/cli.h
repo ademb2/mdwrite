@@ -4,7 +4,7 @@
 #include <QStringList>
 #include <optional>
 
-// Command line handling that runs before the GUI starts, so `omawrite --help`
+// Command line handling that runs before the GUI starts, so `mdwrite --help`
 // answers in the terminal instead of opening a window.
 namespace Cli {
 

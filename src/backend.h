@@ -36,6 +36,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString themePanelBackground READ themePanelBackground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
+    // The document's text for the read-only rendered view. It changes with
+    // every edit, so the view follows external reloads without polling.
+    Q_PROPERTY(QString documentSnapshot READ documentSnapshot NOTIFY documentSnapshotChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -96,6 +99,7 @@ public:
     Q_INVOKABLE QString clipboardUrl() const;
     Q_INVOKABLE QString clipboardText() const;
     Q_INVOKABLE QString documentText() const { return currentDocumentText(); }
+    QString documentSnapshot() const { return currentDocumentText(); }
     Q_INVOKABLE bool editorTextChanged();
     Q_INVOKABLE void setCaretPosition(int position);
     Q_INVOKABLE QString linkUrlAt(int position) const;
@@ -128,10 +132,11 @@ signals:
     void saveDialogRequested(const QUrl &suggestedUrl);
     void saveSucceeded();
     void fileOpened();
+    void documentSnapshotChanged();
     void externalChangeDetected(bool deleted, bool locallyModified);
 
 private:
-    friend class OmawriteTest;
+    friend class MdwriteTest;
 
     void loadDocumentText(const QString &text);
     qreal steppedTextZoom(int direction) const;

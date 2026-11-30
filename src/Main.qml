@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 import QtQuick.Window
+import Mdwrite 1.0
 import "EditorMutations.js" as EditorMutations
 
 ApplicationWindow {
@@ -37,6 +38,10 @@ ApplicationWindow {
         Math.max(360, width - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
         Math.max(0, width - 48))
     property bool closeConfirmed: false
+    // Edit shows the Markdown source; view shows it rendered (tables,
+    // headings, images). New documents start in edit; opened non-empty files
+    // start in view.
+    property bool editMode: true
     property bool searchOpen: false
     property bool searchUpdating: false
     property bool searchReplacing: false
@@ -103,6 +108,39 @@ ApplicationWindow {
         win.visibility = win.visibility === Window.FullScreen
             ? Window.Windowed
             : Window.FullScreen;
+    }
+
+    // Switch between the source editor and the rendered view, keeping the
+    // reader roughly where they were. The rendered view paints only what its
+    // Flickable shows, so this stays cheap for long documents.
+    function setEditMode(edit) {
+        edit = !!edit;
+        if (editMode === edit)
+            return;
+
+        if (edit) {
+            var viewSpan = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+            var viewRatio = viewSpan > 0 ? viewFlick.contentY / viewSpan : 0;
+            editMode = true;
+            Qt.callLater(function() {
+                var editSpan = Math.max(0, editorFlick.contentHeight - editorFlick.height);
+                editorFlick.scrollTo(Math.round(viewRatio * editSpan));
+                // Ctrl+F switches to edit and then opens the search bar, whose
+                // field must keep the focus this would otherwise take.
+                if (!win.searchOpen)
+                    editor.forceActiveFocus();
+            });
+        } else {
+            var editSpan = Math.max(0, editorFlick.contentHeight - editorFlick.height);
+            var editRatio = editSpan > 0 ? editorFlick.contentY / editSpan : 0;
+            editMode = false;
+            if (!win.searchOpen)
+                viewFlick.forceActiveFocus();
+            Qt.callLater(function() {
+                var viewSpan = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+                viewFlick.contentY = Math.round(editRatio * viewSpan);
+            });
+        }
     }
 
     // Only the search field and the next and previous controls select a
@@ -176,7 +214,10 @@ ApplicationWindow {
         // that holds focus leaves the input method with nothing focused for
         // a moment, and fcitx5 can then miss the next Ctrl+F.
         Qt.inputMethod.reset();
-        editor.forceActiveFocus();
+        if (win.editMode)
+            editor.forceActiveFocus();
+        else
+            viewFlick.forceActiveFocus();
         searchOpen = false;
         searchUpdating = true;
         backend.setSearchHighlight("", -1);
@@ -200,31 +241,43 @@ ApplicationWindow {
 
     Shortcut {
         sequence: "Ctrl+H"
-        onActivated: win.openSearch(true)
+        onActivated: {
+            win.setEditMode(true);
+            win.openSearch(true);
+        }
     }
 
     Shortcut {
         sequence: "Ctrl+B"
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.wrapSelection("**")
     }
 
     Shortcut {
         sequence: "Ctrl+I"
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.wrapSelection("*")
     }
 
     Shortcut {
         sequence: "Ctrl+Shift+X"
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.wrapSelection("~~")
     }
 
     Shortcut {
         sequence: "Ctrl+K"
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.insertLink()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+E"
+        onActivated: win.setEditMode(!win.editMode)
     }
 
     Shortcut {
@@ -282,18 +335,23 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Z"
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.undo()
     }
 
     Shortcut {
         sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]
         context: Qt.WindowShortcut
+        enabled: win.editMode
         onActivated: editor.redo()
     }
 
     Shortcut {
         sequence: "Ctrl+F"
-        onActivated: win.openSearch(false)
+        onActivated: {
+            win.setEditMode(true);
+            win.openSearch(false);
+        }
     }
 
     Shortcut {
@@ -328,6 +386,11 @@ ApplicationWindow {
         function onFileOpened() {
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
+            // A filled file opens as a rendered document; an empty one is a
+            // place to start writing. Files named on the command line that do
+            // not exist yet never reach here and stay in edit.
+            win.setEditMode(backend.documentText().trim().length === 0);
+            viewFlick.contentY = 0;
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;
                 win.updateSearch(false);
@@ -452,6 +515,7 @@ ApplicationWindow {
             // word count, and stops just as far short of the top edge.
             anchors.topMargin: win.footerHeight
             anchors.bottomMargin: win.footerHeight
+            visible: win.editMode
             clip: true
             contentWidth: width
             contentHeight: Math.max(height, editor.y + editor.implicitHeight + 220)
@@ -678,6 +742,7 @@ ApplicationWindow {
                 height: Math.max(editorFlick.height - y - 96, implicitHeight + 20)
                 text: ""
                 textFormat: TextEdit.PlainText
+                enabled: win.editMode
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
                 persistentSelection: true
@@ -1100,6 +1165,70 @@ ApplicationWindow {
             }
         }
 
+        // The rendered document. It sits under a transparent Flickable that
+        // owns scrolling, so this item only paints the visible viewport.
+        MarkdownView {
+            id: markdownView
+            objectName: "markdownView"
+            anchors.fill: parent
+            anchors.leftMargin: 24
+            anchors.rightMargin: 24
+            anchors.topMargin: win.footerHeight
+            anchors.bottomMargin: win.footerHeight
+            visible: !win.editMode
+            text: win.editMode ? "" : backend.documentSnapshot
+            baseUrl: backend.fileUrl
+            fontFamily: backend.editorFont
+            fontPixelSize: win.editorFontPixelSize
+            textColor: win.textColor
+            backgroundColor: win.pageColor
+            accentColor: win.darkMode ? "#5584aa" : "#2077b2"
+            borderColor: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.18)
+            columnWidth: win.editorWidth
+            topMargin: Math.max(0, Math.max(42, Math.round(win.height * 0.05)) - win.footerHeight)
+            scrollY: viewFlick.contentY
+        }
+
+        Flickable {
+            id: viewFlick
+            objectName: "viewScroll"
+            anchors.fill: parent
+            anchors.leftMargin: 24
+            anchors.rightMargin: 24
+            anchors.topMargin: win.footerHeight
+            anchors.bottomMargin: win.footerHeight
+            visible: !win.editMode
+            focus: !win.editMode
+            clip: true
+            contentWidth: width
+            contentHeight: Math.max(height, markdownView.contentHeight)
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                policy: ScrollBar.AsNeeded
+            }
+
+            Keys.onPressed: function(event) {
+                var page = Math.max(80, height * 0.85);
+                var maxY = Math.max(0, contentHeight - height);
+                if (event.key === Qt.Key_PageDown) {
+                    contentY = Math.min(maxY, contentY + page);
+                } else if (event.key === Qt.Key_PageUp) {
+                    contentY = Math.max(0, contentY - page);
+                } else if (event.key === Qt.Key_Down) {
+                    contentY = Math.min(maxY, contentY + win.scaledSize(40));
+                } else if (event.key === Qt.Key_Up) {
+                    contentY = Math.max(0, contentY - win.scaledSize(40));
+                } else if (event.key === Qt.Key_Home) {
+                    contentY = 0;
+                } else if (event.key === Qt.Key_End) {
+                    contentY = maxY;
+                } else {
+                    return;
+                }
+                event.accepted = true;
+            }
+        }
+
         Row {
             id: footerStatus
             anchors.left: parent.left
@@ -1131,6 +1260,18 @@ ApplicationWindow {
                 tooltipColor: win.panelColor
                 tooltipTextColor: win.textColor
                 onClicked: backend.openDialog()
+            }
+
+            FooterIconButton {
+                objectName: "modeButton"
+                iconName: win.editMode ? "view" : "edit"
+                size: win.scaledSize(16)
+                iconColor: win.mutedColor
+                opacity: 0.55
+                tooltip: win.editMode ? qsTr("View") : qsTr("Edit")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
+                onClicked: win.setEditMode(!win.editMode)
             }
 
             FooterIconButton {
@@ -1181,7 +1322,7 @@ ApplicationWindow {
             mutedColor: win.mutedColor
             highlightColor: backend.themeAccent
             onFontChosen: function(family) { backend.editorFont = family; }
-            onClosed: editor.forceActiveFocus()
+            onClosed: win.editMode ? editor.forceActiveFocus() : viewFlick.forceActiveFocus()
         }
 
         Label {

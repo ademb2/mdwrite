@@ -24,6 +24,7 @@
 
 #include "backend.h"
 #include "markdownhighlighter.h"
+#include "markdownview.h"
 #include "portalfilepicker.h"
 #include "translator.h"
 
@@ -331,7 +332,7 @@ static QStringList catalogProblems(const QString &folder) {
     return problems;
 }
 
-class OmawriteTest : public QObject {
+class MdwriteTest : public QObject {
     Q_OBJECT
 
 private slots:
@@ -339,6 +340,7 @@ private slots:
         QStandardPaths::setTestModeEnabled(true);
         QVERIFY(m_settingsDirectory.isValid());
         QQuickStyle::setStyle(QStringLiteral("Material"));
+        registerMdwriteTypes();
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
                            m_settingsDirectory.path());
@@ -445,11 +447,11 @@ private slots:
 
     void answersHelpBeforeOpeningAWindow() {
         const QString usage = Cli::usage();
-        QVERIFY(usage.contains(QStringLiteral("omawrite [FILE]")));
+        QVERIFY(usage.contains(QStringLiteral("mdwrite [FILE]")));
         QVERIFY(usage.contains(QStringLiteral("-h, --help")));
 
         const auto answer = [](const QStringList &arguments) {
-            return Cli::handleArguments(QStringList{QStringLiteral("omawrite")} + arguments);
+            return Cli::handleArguments(QStringList{QStringLiteral("mdwrite")} + arguments);
         };
         QCOMPARE(answer({QStringLiteral("--help")}), std::optional<int>(0));
         QCOMPARE(answer({QStringLiteral("-h")}), std::optional<int>(0));
@@ -653,6 +655,64 @@ private slots:
         QCOMPARE(editor->property("text").toString(), QStringLiteral("Short\n"));
         QCOMPARE(document->firstBlock().blockFormat().lineHeight(), qreal(140));
         QVERIFY(!document->isUndoAvailable());
+    }
+
+    void opensFilledFilesInViewAndEmptyFilesInEdit() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString filledPath = directory.filePath(QStringLiteral("notes.md"));
+        const QByteArray contents("# Title\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n");
+        QFile filled(filledPath);
+        QVERIFY(filled.open(QIODevice::WriteOnly));
+        QCOMPARE(filled.write(contents), qint64(contents.size()));
+        filled.close();
+
+        const QString emptyPath = directory.filePath(QStringLiteral("empty.md"));
+        QFile empty(emptyPath);
+        QVERIFY(empty.open(QIODevice::WriteOnly));
+        empty.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(editor);
+        QVERIFY(view);
+
+        // A new window starts ready to write.
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+
+        // Opening a filled file shows it rendered.
+        backend.open(QUrl::fromLocalFile(filledPath));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QVERIFY(!editor->property("enabled").toBool());
+        QCOMPARE(view->property("text").toString(), QString::fromUtf8(contents));
+        QVERIFY(view->property("contentHeight").toDouble() > 0);
+
+        // The mode button returns to editing.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(editor->property("enabled").toBool());
+        QVERIFY(!view->property("visible").toBool());
+
+        // An empty file is a blank page, not a rendered one.
+        backend.open(QUrl::fromLocalFile(emptyPath));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
     }
 
     void searchFollowsEditsWithoutTakingTheCaret() {
@@ -2470,12 +2530,12 @@ private slots:
         QVERIFY(daemon.waitForReadyRead(5000));
         const QString address = QString::fromUtf8(daemon.readLine()).trimmed();
         QDBusConnection serviceBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-service"));
+            QDBusConnection::connectToBus(address, QStringLiteral("mdwrite-portal-service"));
         QDBusConnection clientBus =
-            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-client"));
+            QDBusConnection::connectToBus(address, QStringLiteral("mdwrite-portal-client"));
         const auto cleanup = qScopeGuard([&] {
-            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-client"));
-            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-service"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("mdwrite-portal-client"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("mdwrite-portal-service"));
             daemon.kill();
             daemon.waitForFinished();
         });
@@ -4645,5 +4705,5 @@ private:
     QTemporaryDir m_settingsDirectory;
 };
 
-QTEST_MAIN(OmawriteTest)
-#include "omawrite_tests.moc"
+QTEST_MAIN(MdwriteTest)
+#include "mdwrite_tests.moc"
