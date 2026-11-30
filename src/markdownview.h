@@ -3,6 +3,7 @@
 #include <QColor>
 #include <QFont>
 #include <QQuickPaintedItem>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QUrl>
 
@@ -27,6 +28,7 @@ class MarkdownView : public QQuickPaintedItem {
     Q_PROPERTY(qreal topMargin READ topMargin WRITE setTopMargin NOTIFY topMarginChanged)
     Q_PROPERTY(qreal contentHeight READ contentHeight NOTIFY contentHeightChanged)
     Q_PROPERTY(qreal scrollY READ scrollY WRITE setScrollY NOTIFY scrollYChanged)
+    Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
 
 public:
     explicit MarkdownView(QQuickItem *parent = nullptr);
@@ -61,6 +63,18 @@ public:
     qreal scrollY() const { return m_scrollY; }
     void setScrollY(qreal y);
 
+    bool hasSelection() const { return m_selectionCursor.hasSelection(); }
+
+    // Selection is driven from QML's mouse area and shortcuts. Coordinates
+    // are in this item's space; the view maps them into the document, which
+    // accounts for the centered column and the current scroll offset.
+    Q_INVOKABLE void beginSelection(qreal x, qreal y);
+    Q_INVOKABLE void extendSelection(qreal x, qreal y);
+    Q_INVOKABLE void selectWord(qreal x, qreal y);
+    Q_INVOKABLE void selectAll();
+    Q_INVOKABLE void clearSelection();
+    Q_INVOKABLE void copySelection();
+
     void paint(QPainter *painter) override;
 
 signals:
@@ -72,12 +86,14 @@ signals:
     void topMarginChanged();
     void contentHeightChanged();
     void scrollYChanged();
+    void selectionChanged();
 
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
     QFont documentFont() const;
+    int positionAt(qreal x, qreal y) const;
     void rebuild();
     void styleDocument();
 
@@ -95,5 +111,7 @@ private:
     qreal m_contentHeight = 0;
     qreal m_scrollY = 0;
     QTextDocument m_document;
+    QTextCursor m_selectionCursor;
+    int m_selectionAnchor = 0;
     bool m_rebuilding = false;
 };

@@ -715,6 +715,52 @@ private slots:
         QVERIFY(!view->property("visible").toBool());
     }
 
+    void viewModeSelectsAllAndCopies() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        const QByteArray contents("# Title\n\nSome **bold** text.\n\n- one\n- two\n");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(view);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(!view->property("hasSelection").toBool());
+
+        QGuiApplication::clipboard()->clear();
+        QVERIFY(QMetaObject::invokeMethod(view, "selectAll"));
+        QVERIFY(view->property("hasSelection").toBool());
+        QVERIFY(QMetaObject::invokeMethod(view, "copySelection"));
+        const QString copied = QGuiApplication::clipboard()->text();
+        QVERIFY2(copied.contains(QStringLiteral("Title")), qPrintable(copied));
+        QVERIFY2(copied.contains(QStringLiteral("Some bold text.")), qPrintable(copied));
+        QVERIFY2(copied.contains(QStringLiteral("one\n")), qPrintable(copied));
+
+        // Escape clears the highlight but leaves the copied text alone.
+        QVERIFY(QMetaObject::invokeMethod(view, "clearSelection"));
+        QVERIFY(!view->property("hasSelection").toBool());
+        QCOMPARE(QGuiApplication::clipboard()->text(), copied);
+    }
+
     void searchFollowsEditsWithoutTakingTheCaret() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());

@@ -1,12 +1,15 @@
 #include "markdownview.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QClipboard>
 #include <QFont>
+#include <QGuiApplication>
 #include <QPainter>
 #include <QPalette>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCursor>
+#include <QTextDocumentFragment>
 #include <QTextFrame>
 #include <QTextTable>
 #include <QtQml>
@@ -154,6 +157,75 @@ void MarkdownView::setScrollY(qreal y) {
     emit scrollYChanged();
 }
 
+// Turns a point in this item into the nearest character position in the
+// document. Points outside the text (in a margin, or above/below it) clamp to
+// the closest edge, so dragging past the end keeps extending the selection.
+int MarkdownView::positionAt(qreal x, qreal y) const {
+    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
+    const qreal documentHeight = qMax<qreal>(1, m_document.size().height());
+    QPointF point(x - left, y - m_topMargin + m_scrollY);
+    point.setX(qBound<qreal>(0, point.x(), qMax<qreal>(0, m_columnWidth - 1)));
+    point.setY(qBound<qreal>(0, point.y(), documentHeight - 1));
+
+    int position = m_document.documentLayout()->hitTest(point, Qt::FuzzyHit);
+    if (position < 0)
+        position = m_document.documentLayout()->hitTest(point, Qt::ExactHit);
+    return qBound(0, position, qMax(0, m_document.characterCount() - 1));
+}
+
+void MarkdownView::beginSelection(qreal x, qreal y) {
+    m_selectionAnchor = positionAt(x, y);
+    m_selectionCursor = QTextCursor(&m_document);
+    m_selectionCursor.setPosition(m_selectionAnchor);
+    update();
+    emit selectionChanged();
+}
+
+void MarkdownView::extendSelection(qreal x, qreal y) {
+    if (m_selectionCursor.isNull())
+        return;
+
+    QTextCursor cursor(&m_document);
+    cursor.setPosition(m_selectionAnchor);
+    cursor.setPosition(positionAt(x, y), QTextCursor::KeepAnchor);
+    m_selectionCursor = cursor;
+    update();
+    emit selectionChanged();
+}
+
+void MarkdownView::selectWord(qreal x, qreal y) {
+    m_selectionCursor = QTextCursor(&m_document);
+    m_selectionCursor.setPosition(positionAt(x, y));
+    m_selectionCursor.select(QTextCursor::WordUnderCursor);
+    m_selectionAnchor = m_selectionCursor.anchor();
+    update();
+    emit selectionChanged();
+}
+
+void MarkdownView::selectAll() {
+    m_selectionCursor = QTextCursor(&m_document);
+    m_selectionCursor.select(QTextCursor::Document);
+    m_selectionAnchor = 0;
+    update();
+    emit selectionChanged();
+}
+
+void MarkdownView::clearSelection() {
+    if (m_selectionCursor.isNull())
+        return;
+
+    m_selectionCursor = QTextCursor();
+    update();
+    emit selectionChanged();
+}
+
+void MarkdownView::copySelection() {
+    if (!m_selectionCursor.hasSelection())
+        return;
+
+    QGuiApplication::clipboard()->setText(m_selectionCursor.selection().toPlainText());
+}
+
 QFont MarkdownView::documentFont() const {
     QFont font(m_fontFamily);
     font.setPixelSize(m_fontPixelSize);
@@ -165,6 +237,12 @@ void MarkdownView::rebuild() {
         return;
 
     m_rebuilding = true;
+    if (!m_selectionCursor.isNull()) {
+        // The document is about to be replaced; old positions no longer mean
+        // anything.
+        m_selectionCursor = QTextCursor();
+        emit selectionChanged();
+    }
     m_document.setDocumentMargin(0);
     m_document.setDefaultFont(documentFont());
     m_document.setBaseUrl(m_baseUrl);
@@ -336,6 +414,17 @@ void MarkdownView::paint(QPainter *painter) {
         link = link.lighter(150);
     context.palette.setColor(QPalette::Link, link);
     context.palette.setColor(QPalette::LinkVisited, link);
+    if (m_selectionCursor.hasSelection()) {
+        // The document layout paints selection backgrounds for us.
+        QAbstractTextDocumentLayout::Selection selection;
+        selection.cursor = m_selectionCursor;
+        QColor highlight = link;
+        highlight.setAlphaF(0.3);
+        QTextCharFormat format;
+        format.setBackground(highlight);
+        selection.format = format;
+        context.selections.append(selection);
+    }
     // In document coordinates, the part of the page the viewport shows.
     context.clip = QRectF(0, m_scrollY - m_topMargin, m_columnWidth, height());
     m_document.documentLayout()->draw(painter, context);

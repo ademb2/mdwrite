@@ -1208,6 +1208,23 @@ ApplicationWindow {
             }
 
             Keys.onPressed: function(event) {
+                var commandOnly = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === Qt.ControlModifier;
+                if (commandOnly && event.key === Qt.Key_A) {
+                    markdownView.selectAll();
+                    event.accepted = true;
+                    return;
+                }
+                if (commandOnly && event.key === Qt.Key_C) {
+                    markdownView.copySelection();
+                    event.accepted = true;
+                    return;
+                }
+                if (event.key === Qt.Key_Escape && markdownView.hasSelection) {
+                    markdownView.clearSelection();
+                    event.accepted = true;
+                    return;
+                }
+
                 var page = Math.max(80, height * 0.85);
                 var maxY = Math.max(0, contentHeight - height);
                 if (event.key === Qt.Key_PageDown) {
@@ -1226,6 +1243,59 @@ ApplicationWindow {
                     return;
                 }
                 event.accepted = true;
+            }
+        }
+
+        // Selection for the rendered view. It sits above the Flickable so
+        // mouse drags select text instead of scrolling, and forwards wheel
+        // scrolling to the Flickable that owns the scrollbar and contentY.
+        // The right inset leaves the scrollbar reachable.
+        MouseArea {
+            id: viewSelect
+            objectName: "viewSelect"
+            anchors.fill: parent
+            anchors.leftMargin: 24
+            anchors.rightMargin: 40
+            anchors.topMargin: win.footerHeight
+            anchors.bottomMargin: win.footerHeight
+            visible: !win.editMode
+            enabled: !win.editMode
+            acceptedButtons: Qt.LeftButton
+            cursorShape: Qt.IBeamCursor
+
+            onPressed: function(mouse) {
+                markdownView.beginSelection(mouse.x, mouse.y);
+            }
+
+            onPositionChanged: function(mouse) {
+                if (!pressed)
+                    return;
+                // Dragging past an edge keeps extending the selection while
+                // the page follows, as a text editor would.
+                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+                if (mouse.y < 0) {
+                    viewFlick.contentY = Math.max(0, viewFlick.contentY + mouse.y);
+                } else if (mouse.y > height) {
+                    viewFlick.contentY = Math.min(maxY, viewFlick.contentY + mouse.y - height);
+                }
+                markdownView.extendSelection(mouse.x, mouse.y);
+            }
+
+            onReleased: function(mouse) {
+                markdownView.extendSelection(mouse.x, mouse.y);
+            }
+
+            onDoubleClicked: function(mouse) {
+                markdownView.selectWord(mouse.x, mouse.y);
+            }
+
+            onWheel: function(wheel) {
+                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+                var step = wheel.pixelDelta.y !== 0
+                    ? wheel.pixelDelta.y
+                    : wheel.angleDelta.y / 120 * win.editorFontPixelSize * 3;
+                viewFlick.contentY = Math.min(maxY, Math.max(0, viewFlick.contentY - step));
+                wheel.accepted = true;
             }
         }
 
