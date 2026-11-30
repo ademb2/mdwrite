@@ -183,10 +183,20 @@ void MarkdownView::rebuild() {
     update();
 }
 
-// Qt's Markdown importer makes real QTextTables. Their borders are black by
-// default, which vanishes on a dark page, so give them the theme's color and
-// shade the header row the way a rendered table expects. The editor's own
-// 140% line height carries over to the view so both modes breathe alike.
+// Qt's Markdown importer makes real QTextTables and a flat sequence of
+// blocks, but it gives headings and code no space of their own and leaves
+// paragraphs with the text engine's default margins. This gives each kind of
+// element the vertical rhythm a reader expects, scaled with the text size:
+//
+//   heading      generous space above, a smaller gap below
+//   paragraph    a blank-ish line after
+//   list         items sit together; the list itself gets the paragraph gap
+//   quote        indented, with a paragraph-sized gap after
+//   code / rule  airy above and below
+//   table        space around the frame, and no spacing inside its cells
+//
+// Margins add up in QTextDocument, so the numbers describe the half-gap each
+// element contributes and adjacent elements share the space between them.
 void MarkdownView::styleDocument() {
     QList<QTextTable *> tables;
     appendTables(m_document.rootFrame(), tables);
@@ -198,6 +208,7 @@ void MarkdownView::styleDocument() {
         ? m_headerColor
         : blend(m_backgroundColor, m_textColor, 0.06);
     const int padding = qBound(4, qRound(m_fontPixelSize * 0.35), 14);
+    const qreal em = qMax<qreal>(1, m_fontPixelSize);
     QColor link = m_accentColor.isValid() ? m_accentColor : m_textColor;
     if (m_backgroundColor.lightnessF() < 0.5 && link.lightnessF() < 0.45)
         link = link.lighter(150);
@@ -210,6 +221,8 @@ void MarkdownView::styleDocument() {
         format.setCellPadding(padding);
         format.setCellSpacing(0);
         format.setWidth(QTextLength(QTextLength::PercentageLength, 100));
+        format.setTopMargin(qRound(0.7 * em));
+        format.setBottomMargin(qRound(0.7 * em));
         table->setFormat(format);
 
         for (int column = 0; column < table->columns(); ++column) {
@@ -223,6 +236,7 @@ void MarkdownView::styleDocument() {
         }
     }
 
+    bool firstContentBlock = true;
     for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
         // Qt's importer gives links a fixed blue; take the theme's color.
         for (auto it = block.begin(); !it.atEnd(); ++it) {
@@ -240,10 +254,64 @@ void MarkdownView::styleDocument() {
         }
 
         QTextBlockFormat format = block.blockFormat();
-        if (qFuzzyCompare(format.lineHeight(), qreal(140))
-                && format.lineHeightType() == QTextBlockFormat::ProportionalHeight)
-            continue;
-        format.setLineHeight(140, QTextBlockFormat::ProportionalHeight);
+        const bool inTable = QTextCursor(block).currentTable() != nullptr;
+        const bool empty = block.text().trimmed().isEmpty();
+        const bool rule = format.hasProperty(QTextFormat::BlockTrailingHorizontalRulerWidth);
+        // Qt marks fenced code blocks as non-breakable lines; reading their
+        // first fragment is not safe before the document has a layout.
+        const bool code = format.nonBreakableLines();
+        QTextList *list = QTextCursor(block).currentList();
+        const bool quote = format.leftMargin() > 0;
+
+        qreal top = 0;
+        qreal bottom = 0.8 * em;
+        if (inTable) {
+            // Cell padding is the table's spacing; block margins here would
+            // stretch every row.
+            top = bottom = 0;
+        } else if (empty && !rule) {
+            // The importer leaves empty blocks around tables and code; they
+            // must not add space on top of the element's own margins.
+            top = bottom = 0;
+        } else if (format.headingLevel() > 0) {
+            switch (format.headingLevel()) {
+            case 1: top = 1.3 * em; bottom = 0.65 * em; break;
+            case 2: top = 1.15 * em; bottom = 0.55 * em; break;
+            case 3: top = 1.0 * em; bottom = 0.5 * em; break;
+            case 4: top = 0.85 * em; bottom = 0.45 * em; break;
+            default: top = 0.75 * em; bottom = 0.4 * em; break;
+            }
+        } else if (code) {
+            top = 0.8 * em;
+            bottom = 0.9 * em;
+        } else if (rule) {
+            top = 0.9 * em;
+            bottom = 0.9 * em;
+        } else if (quote) {
+            bottom = 0.6 * em;
+        } else if (list) {
+            // Items in one list read as a block: no gap between them, then a
+            // paragraph-sized gap after the last item.
+            top = 0;
+            bottom = 0;
+            const QTextBlock next = block.next();
+            if (!next.isValid() || QTextCursor(next).currentList() != list)
+                bottom = 0.8 * em;
+        }
+
+        // The view already supplies the page's top margin, so the first
+        // element should not add a heading's worth of space above it.
+        if (firstContentBlock && !empty) {
+            top = 0;
+            firstContentBlock = false;
+        }
+
+        if (!qFuzzyCompare(format.lineHeight(), qreal(140))
+                || format.lineHeightType() != QTextBlockFormat::ProportionalHeight) {
+            format.setLineHeight(140, QTextBlockFormat::ProportionalHeight);
+        }
+        format.setTopMargin(top);
+        format.setBottomMargin(bottom);
         QTextCursor cursor(block);
         cursor.setBlockFormat(format);
     }

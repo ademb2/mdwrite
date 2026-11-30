@@ -5,7 +5,10 @@ A dead-simple Markdown writing app built with Qt Quick and C++ that automaticall
 `mdwrite` keeps Omawrite's plain-text editor and adds a read-only view that
 renders the document the way a reader expects: headings grow, bold and italic
 look bold and italic, tables become real tables with borders and a shaded
-header row, quotes are indented, and images appear. Switch between the two
+header row, quotes are indented, and images appear. Spacing follows the
+element: headings get generous air above and a smaller gap below, paragraphs a
+blank-ish line, table frames space around them, and list items sit together.
+Switch between the two
 with the eye/pencil button in the footer or `Ctrl+E`. New and empty documents
 open in edit mode; opening a filled Markdown file opens it in view mode.
 
