@@ -1263,12 +1263,35 @@ ApplicationWindow {
             acceptedButtons: Qt.LeftButton
             cursorShape: Qt.IBeamCursor
 
+            // Qt's doubleClicked signal arrives after the click's own press
+            // and release, which would leave a press-to-release selection.
+            // Count rapid clicks here instead and pass the count through, so
+            // the second click selects a word and the third a paragraph.
+            property int clickCount: 1
+            property real lastClickX: 0
+            property real lastClickY: 0
+            property double lastClickAt: 0
+
+            function press(mouse) {
+                var now = Date.now();
+                var near = Math.abs(mouse.x - lastClickX) < win.scaledSize(6)
+                        && Math.abs(mouse.y - lastClickY) < win.scaledSize(6);
+                if (now - lastClickAt < 450 && near)
+                    clickCount = Math.min(3, clickCount + 1);
+                else
+                    clickCount = 1;
+                lastClickAt = now;
+                lastClickX = mouse.x;
+                lastClickY = mouse.y;
+                markdownView.beginSelection(mouse.x, mouse.y, clickCount);
+            }
+
             onPressed: function(mouse) {
-                markdownView.beginSelection(mouse.x, mouse.y);
+                press(mouse);
             }
 
             onPositionChanged: function(mouse) {
-                if (!pressed)
+                if (!pressed || clickCount !== 1)
                     return;
                 // Dragging past an edge keeps extending the selection while
                 // the page follows, as a text editor would.
@@ -1282,11 +1305,8 @@ ApplicationWindow {
             }
 
             onReleased: function(mouse) {
-                markdownView.extendSelection(mouse.x, mouse.y);
-            }
-
-            onDoubleClicked: function(mouse) {
-                markdownView.selectWord(mouse.x, mouse.y);
+                if (clickCount === 1)
+                    markdownView.extendSelection(mouse.x, mouse.y);
             }
 
             onWheel: function(wheel) {

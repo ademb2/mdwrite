@@ -13,7 +13,8 @@ blank-ish line, table frames space around them, and list items sit together.
 Switch between the two with the eye/pencil button in the footer or `Ctrl+E`.
 New and empty documents open in edit mode; opening a filled Markdown file
 opens it in view mode. Text in the view is selectable: drag with the mouse,
-double-click for a word, `Ctrl+A` for the whole document, and `Ctrl+C` to copy.
+double-click for a word, triple-click for the paragraph, `Ctrl+A` for the whole
+document, and `Ctrl+C` to copy.
 
 
 ## Install
@@ -31,7 +32,7 @@ This fork is not packaged; build it locally and put `build/mdwrite` on your `PAT
 - `Ctrl+Shift+S` saves as.
 - `Ctrl+O` opens a Markdown file through the portal picker.
 - `Ctrl+E` switches between edit and view.
-- In view mode, drag to select text, double-click for a word, `Ctrl+A` selects all, and `Ctrl+C` copies the rendered text. `Escape` clears the selection.
+- In view mode, drag to select text, double-click for a word, triple-click for the paragraph, `Ctrl+A` selects all, and `Ctrl+C` copies the rendered text. `Escape` clears the selection.
 - `Ctrl+P` opens the system print dialog.
 - `Ctrl+N` opens a new mdwrite window.
 - `Ctrl+Z`, `Ctrl+Shift+Z`, and `Ctrl+Y` handle undo and redo.

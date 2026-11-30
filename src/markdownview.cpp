@@ -173,10 +173,23 @@ int MarkdownView::positionAt(qreal x, qreal y) const {
     return qBound(0, position, qMax(0, m_document.characterCount() - 1));
 }
 
-void MarkdownView::beginSelection(qreal x, qreal y) {
-    m_selectionAnchor = positionAt(x, y);
+void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
+    const int position = positionAt(x, y);
+    m_selectionAnchor = position;
     m_selectionCursor = QTextCursor(&m_document);
-    m_selectionCursor.setPosition(m_selectionAnchor);
+    m_selectionCursor.setPosition(position);
+    if (clickCount == 2) {
+        // A double click takes the word under the pointer.
+        m_selectionCursor.select(QTextCursor::WordUnderCursor);
+    } else if (clickCount >= 3) {
+        // A triple click takes the paragraph, as browsers do. In a rendered
+        // document that paragraph is the line the reader sees. Moving to the
+        // block edges keeps the neighbouring separators out of the copy.
+        m_selectionCursor.movePosition(QTextCursor::StartOfBlock);
+        m_selectionCursor.movePosition(QTextCursor::EndOfBlock,
+                                       QTextCursor::KeepAnchor);
+        m_selectionAnchor = m_selectionCursor.anchor();
+    }
     update();
     emit selectionChanged();
 }
@@ -189,15 +202,6 @@ void MarkdownView::extendSelection(qreal x, qreal y) {
     cursor.setPosition(m_selectionAnchor);
     cursor.setPosition(positionAt(x, y), QTextCursor::KeepAnchor);
     m_selectionCursor = cursor;
-    update();
-    emit selectionChanged();
-}
-
-void MarkdownView::selectWord(qreal x, qreal y) {
-    m_selectionCursor = QTextCursor(&m_document);
-    m_selectionCursor.setPosition(positionAt(x, y));
-    m_selectionCursor.select(QTextCursor::WordUnderCursor);
-    m_selectionAnchor = m_selectionCursor.anchor();
     update();
     emit selectionChanged();
 }

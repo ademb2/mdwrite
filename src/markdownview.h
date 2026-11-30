@@ -68,9 +68,8 @@ public:
     // Selection is driven from QML's mouse area and shortcuts. Coordinates
     // are in this item's space; the view maps them into the document, which
     // accounts for the centered column and the current scroll offset.
-    Q_INVOKABLE void beginSelection(qreal x, qreal y);
+    Q_INVOKABLE void beginSelection(qreal x, qreal y, int clickCount = 1);
     Q_INVOKABLE void extendSelection(qreal x, qreal y);
-    Q_INVOKABLE void selectWord(qreal x, qreal y);
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void copySelection();
