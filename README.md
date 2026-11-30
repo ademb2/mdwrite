@@ -2,18 +2,17 @@
 
 A dead-simple Markdown writing app built with Qt Quick and C++ that automatically follows system dark/light mode. It started as a fork of [Omawrite](https://github.com/omacom-io/omawrite) and adds a rendered view mode.
 
+![The same document in edit mode on the left and view mode on the right](docs/edit-and-view.png)
+
 `mdwrite` keeps Omawrite's plain-text editor and adds a read-only view that
 renders the document the way a reader expects: headings grow, bold and italic
 look bold and italic, tables become real tables with borders and a shaded
 header row, quotes are indented, and images appear. Spacing follows the
 element: headings get generous air above and a smaller gap below, paragraphs a
 blank-ish line, table frames space around them, and list items sit together.
-Switch between the two
-with the eye/pencil button in the footer or `Ctrl+E`. New and empty documents
-open in edit mode; opening a filled Markdown file opens it in view mode.
-
-<img width="2948" height="3227" alt="screenshot-2026-06-23_15-24-08" src="https://github.com/user-attachments/assets/4e930c0d-edda-4046-b444-a59eff523329" />
-<img width="2948" height="3227" alt="screenshot-2026-06-23_15-23-23" src="https://github.com/user-attachments/assets/8ced7c26-961b-4ded-b263-84403001a951" />
+Switch between the two with the eye/pencil button in the footer or `Ctrl+E`.
+New and empty documents open in edit mode; opening a filled Markdown file
+opens it in view mode.
 
 
 ## Install
