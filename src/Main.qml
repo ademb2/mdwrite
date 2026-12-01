@@ -115,9 +115,9 @@ ApplicationWindow {
     }
 
     // Keep the reader inside the rendered page after its height changes. A
-    // reload can rebuild the document after the Flickable has already taken
-    // the new height, so clamp explicitly as well as letting the Flickable do
-    // it.
+    // reload rebuilds the document lazily, so the Flickable can still hold the
+    // old height when the file arrives; its onContentHeightChanged handler
+    // clamps again once the new height lands.
     function clampViewScroll() {
         var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
         if (viewFlick.contentY > maxY)
@@ -419,12 +419,10 @@ ApplicationWindow {
                 viewFlick.contentY = 0;
             } else if (reloading) {
                 // Keep the writer's mode and, in view mode, their place in
-                // the document. A shorter document clamps cleanly instead of
-                // jumping back to the top.
-                if (!win.editMode) {
+                // the document. A shorter document clamps when its rebuilt
+                // height reaches the Flickable instead of jumping to the top.
+                if (!win.editMode)
                     win.clampViewScroll();
-                    Qt.callLater(win.clampViewScroll);
-                }
             } else {
                 // A newly opened filled file is a page to read.
                 win.setEditMode(false);
@@ -1245,6 +1243,9 @@ ApplicationWindow {
             contentWidth: width
             contentHeight: Math.max(height, markdownView.contentHeight)
             boundsBehavior: Flickable.StopAtBounds
+            // The rendered document rebuilds asynchronously, so the new
+            // height may arrive after the reload. Clamp as soon as it does.
+            onContentHeightChanged: if (!win.editMode) win.clampViewScroll()
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
             }

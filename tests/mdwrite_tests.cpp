@@ -818,6 +818,10 @@ private slots:
         const qreal oldContentY = scroll->property("contentY").toDouble();
         backend.reloadFromDisk();
         QTRY_COMPARE(view->property("text").toString(), QString::fromUtf8(mediumContents));
+        // The rendered view rebuilds asynchronously, so wait for the Flickable
+        // to take the shorter document's height before reading the new max.
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    < oldContentY + scroll->property("height").toDouble());
         const qreal newMax = scroll->property("contentHeight").toDouble()
                              - scroll->property("height").toDouble();
         QVERIFY(newMax > 0);
