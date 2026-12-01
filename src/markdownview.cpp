@@ -2,6 +2,7 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QFont>
 #include <QGuiApplication>
 #include <QImage>
@@ -28,6 +29,17 @@ QColor blend(const QColor &from, const QColor &to, qreal amount) {
     return QColor::fromRgbF(from.redF() + (to.redF() - from.redF()) * amount,
                             from.greenF() + (to.greenF() - from.greenF()) * amount,
                             from.blueF() + (to.blueF() - from.blueF()) * amount);
+}
+
+// Rendered Markdown should never hand a local file or a script to the desktop.
+// Web pages and mail are the only destinations a reader can expect to open.
+bool isSafeLink(const QUrl &url) {
+    if (url.isEmpty() || !url.isValid())
+        return false;
+    const QString scheme = url.scheme();
+    return scheme.compare(QLatin1String("http"), Qt::CaseInsensitive) == 0
+        || scheme.compare(QLatin1String("https"), Qt::CaseInsensitive) == 0
+        || scheme.compare(QLatin1String("mailto"), Qt::CaseInsensitive) == 0;
 }
 
 void appendTables(QTextFrame *frame, QList<QTextTable *> &tables) {
@@ -223,6 +235,29 @@ int MarkdownView::positionAt(qreal x, qreal y) const {
     if (position < 0)
         position = m_document.documentLayout()->hitTest(point, Qt::ExactHit);
     return qBound(0, position, qMax(0, m_document.characterCount() - 1));
+}
+
+// Returns the destination under a point in this item, or an empty string when
+// the point is outside the reading column or over ordinary text.
+QString MarkdownView::linkAt(qreal x, qreal y) const {
+    ensureUpToDate();
+    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
+    const QPointF point(x - left, y - m_topMargin + m_scrollY);
+    if (point.x() < 0 || point.x() > m_columnWidth || point.y() < 0
+            || point.y() > m_document.size().height())
+        return QString();
+    return m_document.documentLayout()->anchorAt(point);
+}
+
+bool MarkdownView::openLink(const QString &href) const {
+    const QUrl url(href.trimmed());
+    if (!isSafeLink(url))
+        return false;
+    return QDesktopServices::openUrl(url);
+}
+
+bool MarkdownView::isSafeLinkForTest(const QString &href) const {
+    return isSafeLink(QUrl(href.trimmed()));
 }
 
 void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {

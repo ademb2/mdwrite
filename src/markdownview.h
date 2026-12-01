@@ -93,6 +93,12 @@ public:
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void copySelection();
 
+    // Links are hovered and opened from QML. linkAt() maps this item's
+    // coordinates into the document; openLink() refuses destinations that
+    // could run local programs or scripts.
+    Q_INVOKABLE QString linkAt(qreal x, qreal y) const;
+    Q_INVOKABLE bool openLink(const QString &href) const;
+
     void paint(QPainter *painter) override;
 
 signals:
@@ -120,6 +126,10 @@ private:
         ensureUpToDate();
         return m_parseCount;
     }
+
+    // Lets tests exercise the scheme policy without asking the desktop to
+    // launch a browser or mail client.
+    bool isSafeLinkForTest(const QString &href) const;
 
     QFont documentFont() const;
     int positionAt(qreal x, qreal y) const;

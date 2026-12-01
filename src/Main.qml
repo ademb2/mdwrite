@@ -1246,6 +1246,12 @@ ApplicationWindow {
             // The rendered document rebuilds asynchronously, so the new
             // height may arrive after the reload. Clamp as soon as it does.
             onContentHeightChanged: if (!win.editMode) win.clampViewScroll()
+            // A tooltip describes the link under the cursor, not the one that
+            // has just scrolled away from it.
+            onContentYChanged: {
+                if (typeof viewSelect !== "undefined" && viewSelect)
+                    viewSelect.clearLinkHover();
+            }
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
             }
@@ -1304,7 +1310,8 @@ ApplicationWindow {
             visible: !win.editMode
             enabled: !win.editMode
             acceptedButtons: Qt.LeftButton
-            cursorShape: Qt.IBeamCursor
+            hoverEnabled: true
+            cursorShape: hoveredLinkUrl.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor
 
             // Qt's doubleClicked signal arrives after the click's own press
             // and release, which would leave a press-to-release selection.
@@ -1314,6 +1321,28 @@ ApplicationWindow {
             property real lastClickX: 0
             property real lastClickY: 0
             property double lastClickAt: 0
+            property real pressX: 0
+            property real pressY: 0
+            property string hoveredLinkUrl: ""
+            property real linkHoverX: 0
+            property real linkHoverY: 0
+
+            // Pointer coordinates are mapped through both items so mirrored
+            // layouts cannot shift the link under the cursor.
+            function documentPoint(mouse) {
+                return viewSelect.mapToItem(markdownView, mouse.x, mouse.y);
+            }
+
+            function clearLinkHover() {
+                hoveredLinkUrl = "";
+            }
+
+            function updateLinkHover(mouse) {
+                var point = documentPoint(mouse);
+                linkHoverX = mouse.x;
+                linkHoverY = mouse.y;
+                hoveredLinkUrl = markdownView.linkAt(point.x, point.y);
+            }
 
             function press(mouse) {
                 var now = Date.now();
@@ -1326,7 +1355,10 @@ ApplicationWindow {
                 lastClickAt = now;
                 lastClickX = mouse.x;
                 lastClickY = mouse.y;
-                markdownView.beginSelection(mouse.x, mouse.y, clickCount);
+                pressX = mouse.x;
+                pressY = mouse.y;
+                var point = documentPoint(mouse);
+                markdownView.beginSelection(point.x, point.y, clickCount);
             }
 
             onPressed: function(mouse) {
@@ -1334,7 +1366,14 @@ ApplicationWindow {
             }
 
             onPositionChanged: function(mouse) {
-                if (!pressed || clickCount !== 1)
+                if (!pressed) {
+                    updateLinkHover(mouse);
+                    return;
+                }
+                // A drag is a selection, not a hover; do not leave a tooltip
+                // behind while the pointer moves over the text.
+                clearLinkHover();
+                if (clickCount !== 1)
                     return;
                 // Dragging past an edge keeps extending the selection while
                 // the page follows, as a text editor would.
@@ -1344,15 +1383,51 @@ ApplicationWindow {
                 } else if (mouse.y > height) {
                     viewFlick.contentY = Math.min(maxY, viewFlick.contentY + mouse.y - height);
                 }
-                markdownView.extendSelection(mouse.x, mouse.y);
+                var point = documentPoint(mouse);
+                markdownView.extendSelection(point.x, point.y);
             }
 
             onReleased: function(mouse) {
-                if (clickCount === 1)
-                    markdownView.extendSelection(mouse.x, mouse.y);
+                var point = documentPoint(mouse);
+                if (clickCount === 1) {
+                    var href = markdownView.linkAt(point.x, point.y);
+                    var moved = Math.abs(mouse.x - pressX) >= win.scaledSize(4)
+                            || Math.abs(mouse.y - pressY) >= win.scaledSize(4);
+                    markdownView.extendSelection(point.x, point.y);
+                    // Only a clean click on a link opens it: a drag or a
+                    // double/triple click keeps selecting instead.
+                    if (href.length > 0 && !moved && !markdownView.hasSelection)
+                        markdownView.openLink(href);
+                }
+            }
+
+            onExited: clearLinkHover()
+            onVisibleChanged: clearLinkHover()
+
+            ToolTip {
+                objectName: "viewLinkTooltip"
+                visible: viewSelect.hoveredLinkUrl.length > 0
+                x: viewSelect.linkHoverX + 12
+                y: viewSelect.linkHoverY + 20
+                contentItem: Label {
+                    objectName: "viewLinkTooltipText"
+                    // A destination is document text; show it even when it
+                    // looks like markup.
+                    textFormat: Text.PlainText
+                    text: viewSelect.hoveredLinkUrl
+                    color: win.textColor
+                    font.family: backend.editorFont
+                    font.pixelSize: win.scaledSize(12)
+                    elide: Text.ElideMiddle
+                }
+                background: Rectangle {
+                    color: win.panelColor
+                }
+                width: Math.min(implicitWidth, win.width - 32)
             }
 
             onWheel: function(wheel) {
+                clearLinkHover();
                 var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
                 var step = wheel.pixelDelta.y !== 0
                     ? wheel.pixelDelta.y
