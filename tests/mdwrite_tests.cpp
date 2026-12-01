@@ -17,6 +17,7 @@
 #include <QQuickTextDocument>
 #include <QStandardPaths>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QMimeData>
 #include <private/qguiapplication_p.h>
 #include <qpa/qplatformtheme.h>
@@ -97,6 +98,18 @@ private:
     QDBusConnection m_bus;
     QString m_clientService;
     FakePortalRequest *m_request;
+};
+
+// Captures links that would have gone to the desktop, so tests can verify the
+// link policy without launching an external browser.
+class RecordingUrlHandler : public QObject {
+    Q_OBJECT
+
+public:
+    QList<QUrl> opened;
+
+public slots:
+    void handleUrl(const QUrl &url) { opened.append(url); }
 };
 
 // Wraps the active platform theme and swaps the keys for the next and
@@ -925,6 +938,127 @@ private slots:
         QVERIFY(!constView.hasSelection());
         constView.ensureUpToDate();
         QVERIFY(constView.positionAt(0, 0) >= 0);
+        QCOMPARE(constView.linkAt(0, 0), QString());
+        QVERIFY(constView.isSafeLinkForTest(QStringLiteral("https://example.com")));
+        QVERIFY(!constView.isSafeLinkForTest(QStringLiteral("file:///etc/passwd")));
+    }
+
+    void viewLinkAtFindsLinksInDocumentCoordinates() {
+        MarkdownView view;
+        view.setWidth(480);
+        view.setHeight(320);
+        view.setColumnWidth(400);
+        view.setTopMargin(42);
+        view.setText(QStringLiteral("[label](https://example.com)\n\nplain text\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        const qreal left = qMax<qreal>(0, (view.width() - view.columnWidth()) / 2);
+        const auto linkAt = [&view](qreal x, qreal y) {
+            QString href;
+            const bool invoked = QMetaObject::invokeMethod(
+                &view, "linkAt", Q_RETURN_ARG(QString, href),
+                Q_ARG(qreal, x), Q_ARG(qreal, y));
+            return invoked ? href : QStringLiteral("<linkAt is not invokable>");
+        };
+        const auto pointOnLink = [&]() {
+            for (QTextBlock block = view.m_document.begin(); block.isValid();
+                 block = block.next()) {
+                for (auto it = block.begin(); !it.atEnd(); ++it) {
+                    const QTextFragment fragment = it.fragment();
+                    if (!fragment.isValid() || !fragment.charFormat().isAnchor())
+                        continue;
+                    const int offset = fragment.position() - block.position();
+                    const QTextLine line = block.layout()->lineForTextPosition(offset);
+                    const QRectF blockRect =
+                        view.m_document.documentLayout()->blockBoundingRect(block);
+                    return QPointF(left + line.cursorToX(offset) + 1,
+                                   view.topMargin() + blockRect.top() + line.y()
+                                       + line.height() / 2);
+                }
+            }
+            return QPointF(-1, -1);
+        };
+
+        const QPointF onLink = pointOnLink();
+        QVERIFY(onLink.x() >= 0);
+        QCOMPARE(linkAt(onLink.x(), onLink.y()), QStringLiteral("https://example.com"));
+
+        // The prose below the link is not a link.
+        QTextBlock prose;
+        for (QTextBlock block = view.m_document.begin(); block.isValid();
+             block = block.next()) {
+            if (block.text().contains(QStringLiteral("plain text"))) {
+                prose = block;
+                break;
+            }
+        }
+        QVERIFY(prose.isValid());
+        const QTextLine proseLine = prose.layout()->lineForTextPosition(0);
+        const QRectF proseRect =
+            view.m_document.documentLayout()->blockBoundingRect(prose);
+        const QPointF onProse(left + proseLine.cursorToX(0) + 1,
+                              view.topMargin() + proseRect.top() + proseLine.y()
+                                  + proseLine.height() / 2);
+        QCOMPARE(linkAt(onProse.x(), onProse.y()), QString());
+
+        // Points outside the reading column or above the document are empty.
+        QCOMPARE(linkAt(left - 1, onLink.y()), QString());
+        QCOMPARE(linkAt(onLink.x(), -1), QString());
+
+        // The hit test follows the same scroll offset the painter uses.
+        view.setScrollY(30);
+        QCOMPARE(linkAt(onLink.x(), onLink.y() - 30),
+                 QStringLiteral("https://example.com"));
+    }
+
+    void viewOpenLinkAcceptsOnlySafeSchemes() {
+        MarkdownView view;
+        RecordingUrlHandler handler;
+        const QStringList schemes = {
+            QStringLiteral("http"), QStringLiteral("https"), QStringLiteral("mailto")
+        };
+        for (const QString &scheme : schemes)
+            QDesktopServices::setUrlHandler(scheme, &handler, "handleUrl");
+        const auto unregister = qScopeGuard([&schemes]() {
+            for (const QString &scheme : schemes)
+                QDesktopServices::unsetUrlHandler(scheme);
+        });
+
+        bool opened = false;
+        QVERIFY2(QMetaObject::invokeMethod(&view, "openLink",
+                                           Q_RETURN_ARG(bool, opened),
+                                           Q_ARG(QString, QStringLiteral("https://example.com/page"))),
+                 "openLink should be Q_INVOKABLE");
+        QVERIFY(opened);
+        QCOMPARE(handler.opened.size(), 1);
+        QCOMPARE(handler.opened.constLast(), QUrl(QStringLiteral("https://example.com/page")));
+
+        const auto openLink = [&view](const QString &href) {
+            bool result = false;
+            QMetaObject::invokeMethod(&view, "openLink", Q_RETURN_ARG(bool, result),
+                                      Q_ARG(QString, href));
+            return result;
+        };
+
+        QVERIFY(openLink(QStringLiteral("http://example.com")));
+        QVERIFY(openLink(QStringLiteral("mailto:writer@example.com")));
+        QCOMPARE(handler.opened.size(), 3);
+        QCOMPARE(handler.opened.at(1), QUrl(QStringLiteral("http://example.com")));
+        QCOMPARE(handler.opened.at(2), QUrl(QStringLiteral("mailto:writer@example.com")));
+
+        // Unsafe or malformed destinations are rejected before the desktop
+        // ever sees them.
+        QVERIFY(!openLink(QStringLiteral("file:///etc/passwd")));
+        QVERIFY(!openLink(QStringLiteral("javascript:alert(1)")));
+        QVERIFY(!openLink(QString()));
+        QVERIFY(!openLink(QStringLiteral("not a url")));
+        QCOMPARE(handler.opened.size(), 3);
+
+        // The same policy the click path uses, checked directly.
+        QVERIFY(view.isSafeLinkForTest(QStringLiteral("https://example.com")));
+        QVERIFY(view.isSafeLinkForTest(QStringLiteral("mailto:writer@example.com")));
+        QVERIFY(!view.isSafeLinkForTest(QStringLiteral("javascript:alert(1)")));
+        QVERIFY(!view.isSafeLinkForTest(QString()));
     }
 
     void viewSkipsContentHeightUpdateWhileRebuildIsPending() {
