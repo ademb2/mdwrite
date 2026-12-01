@@ -17,7 +17,9 @@ can start typing. Reloading a file keeps the mode you are in (a file that has
 become empty returns to edit) and, in view mode, keeps your place in the
 document. Text in the view is selectable: drag with the mouse, double-click for
 a word, triple-click for the paragraph, `Ctrl+A` for the whole document, and
-`Ctrl+C` to copy.
+`Ctrl+C` to copy. Links show their destination in a tooltip and open with a
+click, and `Up`, `Down`, `PageUp`, `PageDown`, `Home`, and `End` scroll the
+rendered page.
 
 
 ## Install

@@ -760,26 +760,13 @@ private slots:
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
 
-        const auto writeFile = [](const QString &path, const QByteArray &contents) {
-            QFile file(path);
-            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                return false;
-            const bool written = file.write(contents) == qint64(contents.size());
-            file.close();
-            return written;
-        };
-
-        QByteArray tallContents;
-        for (int i = 0; i < 120; ++i) {
-            tallContents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
-                            + QByteArray::number(i) + ".\n\n";
-        }
+        const QByteArray tallContents = headingDocument(120);
         const QString tallPath = directory.filePath(QStringLiteral("tall.md"));
-        QVERIFY(writeFile(tallPath, tallContents));
+        writeFile(tallPath, tallContents);
 
         const QString otherPath = directory.filePath(QStringLiteral("other.md"));
         const QByteArray otherContents("# Second\n\nOther text.\n");
-        QVERIFY(writeFile(otherPath, otherContents));
+        writeFile(otherPath, otherContents);
 
         Backend backend;
         QQmlEngine engine;
@@ -822,12 +809,8 @@ private slots:
 
         // A shorter document clamps the kept scroll offset instead of
         // jumping to the top.
-        QByteArray mediumContents;
-        for (int i = 0; i < 60; ++i) {
-            mediumContents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
-                              + QByteArray::number(i) + ".\n\n";
-        }
-        QVERIFY(writeFile(tallPath, mediumContents));
+        const QByteArray mediumContents = headingDocument(60);
+        writeFile(tallPath, mediumContents);
         const qreal oldMax = scroll->property("contentHeight").toDouble()
                              - scroll->property("height").toDouble();
         QVERIFY(oldMax > 0);
@@ -854,10 +837,104 @@ private slots:
         QCOMPARE(scroll->property("contentY").toDouble(), 0.0);
 
         // A reload that leaves the file empty returns to editing.
-        QVERIFY(writeFile(otherPath, QByteArray()));
+        writeFile(otherPath, QByteArray());
         backend.reloadFromDisk();
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(!view->property("visible").toBool());
+    }
+
+    void savingKeepsTheModeWhenTheSavedFileIsReloaded() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(editor);
+        QVERIFY(view);
+
+        // Saving a file started from the command line gives it a URL. A
+        // reload of that same file must keep editing, not open it as a new
+        // page in view mode.
+        const QString path = directory.filePath(QStringLiteral("draft.md"));
+        QVERIFY(!QFileInfo::exists(path));
+        backend.openOrStartFile(QUrl::fromLocalFile(path));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(QMetaObject::invokeMethod(editor, "forceActiveFocus"));
+        QTRY_VERIFY(editor->property("activeFocus").toBool());
+        for (char c : QByteArrayLiteral("draft"))
+            QTest::keyClick(window, c);
+        QTRY_COMPARE(editor->property("text").toString(), QStringLiteral("draft"));
+        QVERIFY(backend.modified());
+        backend.save();
+        QCOMPARE(readFile(path), QByteArray("draft"));
+
+        writeFile(path, "changed elsewhere");
+        backend.reloadFromDisk();
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("changed elsewhere"));
+
+        // Save As moves the document to a new URL, whose reload must also be
+        // recognized as the same file.
+        const QString savedAsPath = directory.filePath(QStringLiteral("saved-as.md"));
+        backend.saveAs(QUrl::fromLocalFile(savedAsPath));
+        QCOMPARE(readFile(savedAsPath), QByteArray("changed elsewhere"));
+        writeFile(savedAsPath, "changed again");
+        backend.reloadFromDisk();
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("changed again"));
+    }
+
+    void startingANewFileKeepsTheModeWhenTheFileAppearsAndReloads() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(editor);
+        QVERIFY(view);
+
+        // A command-line file that does not exist yet starts in edit mode.
+        // Once something writes it, reloading it is still the same document,
+        // so the writer keeps editing rather than being thrown into view mode.
+        const QString path = directory.filePath(QStringLiteral("new.md"));
+        QVERIFY(!QFileInfo::exists(path));
+        backend.openOrStartFile(QUrl::fromLocalFile(path));
+        QVERIFY(window->property("editMode").toBool());
+
+        writeFile(path, "# New\n\nWritten elsewhere.\n");
+        backend.reloadFromDisk();
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+        QCOMPARE(editor->property("text").toString(),
+                 QStringLiteral("# New\n\nWritten elsewhere.\n"));
     }
 
     void switchingToViewClosesSearch() {
@@ -965,11 +1042,7 @@ private slots:
         QVERIFY(directory.isValid());
 
         const QString path = directory.filePath(QStringLiteral("long.md"));
-        QByteArray contents;
-        for (int i = 0; i < 120; ++i) {
-            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
-                        + QByteArray::number(i) + ".\n\n";
-        }
+        const QByteArray contents = headingDocument(120);
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         QCOMPARE(file.write(contents), qint64(contents.size()));
@@ -1030,10 +1103,82 @@ private slots:
         QVERIFY(qAbs(scroll->property("contentY").toDouble() - 120.0) < 0.5);
         QVERIFY(!linger->property("running").toBool());
 
-        // A plain wheel scrolls and keeps the vertical scrollbar on screen
-        // while the page is moving.
+        // A plain wheel scrolls smoothly and keeps the vertical scrollbar on
+        // screen while the page is moving.
         wheel(Qt::NoModifier, 120);
-        QVERIFY(scroll->property("contentY").toDouble() < 120.0);
+        QTRY_VERIFY(scroll->property("contentY").toDouble() < 120.0);
+        QVERIFY(linger->property("running").toBool());
+        QVERIFY(bar->property("active").toBool());
+
+        backend.resetTextSize();
+    }
+
+    void viewModeWheelOverTheScrollBarZoomsAndScrolls() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("long.md"));
+        const QByteArray contents = headingDocument(120);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        backend.resetTextSize();
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        QObject *bar = window->findChild<QObject *>(QStringLiteral("viewScrollBar"));
+        QObject *linger = window->findChild<QObject *>(QStringLiteral("viewScrollLinger"));
+        QVERIFY(scroll);
+        QVERIFY(bar);
+        QVERIFY(linger);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    > scroll->property("height").toDouble());
+
+        scroll->setProperty("contentY", 120.0);
+        QCOMPARE(scroll->property("contentY").toDouble(), 120.0);
+        QVERIFY(QMetaObject::invokeMethod(linger, "stop"));
+
+        // The scrollbar occupies the 16px strip the selection mouse area
+        // deliberately leaves uncovered. Wheel events there belong to the
+        // rendered page just as much as events over its text.
+        const QPointF strip = scroll->mapToScene(
+            QPointF(scroll->width() - 6, scroll->height() / 2));
+        QTest::mouseMove(window, strip.toPoint());
+        const auto wheel = [&](Qt::KeyboardModifiers modifiers, int angleDelta) {
+            QWheelEvent event(strip, window->mapToGlobal(strip.toPoint()),
+                              QPoint(), QPoint(0, angleDelta), Qt::NoButton,
+                              modifiers, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(window, &event);
+        };
+
+        // Ctrl+wheel zooms instead of scrolling, even over the scrollbar.
+        wheel(Qt::ControlModifier, 120);
+        QCOMPARE(backend.textScale(), 1.1);
+        QVERIFY(qAbs(scroll->property("contentY").toDouble() - 120.0) < 0.5);
+        QVERIFY(!linger->property("running").toBool());
+
+        // A plain wheel scrolls smoothly and reveals the scrollbar.
+        wheel(Qt::NoModifier, 120);
+        QTRY_VERIFY(scroll->property("contentY").toDouble() < 120.0);
         QVERIFY(linger->property("running").toBool());
         QVERIFY(bar->property("active").toBool());
 
@@ -1047,11 +1192,7 @@ private slots:
         QVERIFY(directory.isValid());
 
         const QString path = directory.filePath(QStringLiteral("long.md"));
-        QByteArray contents;
-        for (int i = 0; i < 120; ++i) {
-            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
-                        + QByteArray::number(i) + ".\n\n";
-        }
+        const QByteArray contents = headingDocument(120);
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         QCOMPARE(file.write(contents), qint64(contents.size()));
@@ -1326,11 +1467,7 @@ private slots:
         QVERIFY(directory.isValid());
 
         const QString path = directory.filePath(QStringLiteral("long.md"));
-        QByteArray contents;
-        for (int i = 0; i < 120; ++i) {
-            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
-                        + QByteArray::number(i) + ".\n\n";
-        }
+        const QByteArray contents = headingDocument(120);
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         QCOMPARE(file.write(contents), qint64(contents.size()));
@@ -1689,6 +1826,26 @@ private slots:
             QVERIFY(first.layout()->lineAt(line).width() <= view.columnWidth());
     }
 
+    void viewStartsWithTightFencedCodeWhenItsFirstLineIsBlank() {
+        MarkdownView view;
+        view.setHeaderColor(QColor(QStringLiteral("#eeeeee")));
+        view.setText(QStringLiteral("```\n \nfirst\n```\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        QTextBlock firstCode;
+        for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
+            if (block.blockFormat().hasProperty(QTextFormat::BlockCodeFence)) {
+                firstCode = block;
+                break;
+            }
+        }
+        QVERIFY(firstCode.isValid());
+        QVERIFY(firstCode.text().trimmed().isEmpty());
+        // The view already supplies the page's top margin, so even a blank
+        // first line of a fenced block must not add a code panel's top gap.
+        QCOMPARE(firstCode.blockFormat().topMargin(), 0.0);
+    }
+
     void viewShadesInlineCodeWithoutShadingProse() {
         MarkdownView view;
         view.setHeaderColor(QColor(QStringLiteral("#dddddd")));
@@ -1719,18 +1876,11 @@ private slots:
         view.setText(QStringLiteral("- one\n- two\n  - two a\n  - two b\n- three\n\nAfter\n"));
         QVERIFY(view.contentHeight() > 0);
 
-        auto find = [&](const QString &text) {
-            for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
-                if (block.text() == text)
-                    return block;
-            }
-            return QTextBlock();
-        };
-        const QTextBlock one = find(QStringLiteral("one"));
-        const QTextBlock two = find(QStringLiteral("two"));
-        const QTextBlock twoA = find(QStringLiteral("two a"));
-        const QTextBlock twoB = find(QStringLiteral("two b"));
-        const QTextBlock three = find(QStringLiteral("three"));
+        const QTextBlock one = findBlock(view.m_document, QStringLiteral("one"));
+        const QTextBlock two = findBlock(view.m_document, QStringLiteral("two"));
+        const QTextBlock twoA = findBlock(view.m_document, QStringLiteral("two a"));
+        const QTextBlock twoB = findBlock(view.m_document, QStringLiteral("two b"));
+        const QTextBlock three = findBlock(view.m_document, QStringLiteral("three"));
         for (const QTextBlock &block : {one, two, twoA, twoB, three}) {
             QVERIFY(block.isValid());
             QVERIFY(QTextCursor(block).currentList() != nullptr);
@@ -1752,16 +1902,9 @@ private slots:
         view.setText(QStringLiteral("> paragraph\n>\n> - one\n> - two\n\nAfter\n"));
         QVERIFY(view.contentHeight() > 0);
 
-        auto find = [&](const QString &text) {
-            for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
-                if (block.text() == text)
-                    return block;
-            }
-            return QTextBlock();
-        };
-        const QTextBlock quote = find(QStringLiteral("paragraph"));
-        const QTextBlock one = find(QStringLiteral("one"));
-        const QTextBlock two = find(QStringLiteral("two"));
+        const QTextBlock quote = findBlock(view.m_document, QStringLiteral("paragraph"));
+        const QTextBlock one = findBlock(view.m_document, QStringLiteral("one"));
+        const QTextBlock two = findBlock(view.m_document, QStringLiteral("two"));
         QVERIFY(quote.isValid());
         QVERIFY(one.isValid());
         QVERIFY(two.isValid());
@@ -5873,6 +6016,25 @@ private:
         if (editor)
             backend.attachDocument(editor->property("doc").value<QObject *>());
         return editor;
+    }
+
+    // A tall document whose headings and paragraphs give the view something
+    // to scroll through.
+    static QByteArray headingDocument(int count) {
+        QByteArray contents;
+        for (int i = 0; i < count; ++i) {
+            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                        + QByteArray::number(i) + ".\n\n";
+        }
+        return contents;
+    }
+
+    static QTextBlock findBlock(const QTextDocument &document, const QString &text) {
+        for (QTextBlock block = document.begin(); block.isValid(); block = block.next()) {
+            if (block.text() == text)
+                return block;
+        }
+        return QTextBlock();
     }
 
     static void writeFile(const QString &path, const QByteArray &contents) {

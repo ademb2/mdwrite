@@ -9,9 +9,9 @@
 #include <QList>
 #include <QPainter>
 #include <QPalette>
-#include <QPair>
 #include <QTextBlock>
 #include <QTextBlockFormat>
+#include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocumentFragment>
 #include <QTextFrame>
@@ -59,6 +59,29 @@ void appendTables(QTextFrame *frame, QList<QTextTable *> &tables) {
 bool isCodeBlock(const QTextBlock &block) {
     const QTextBlockFormat format = block.blockFormat();
     return format.hasProperty(QTextFormat::BlockCodeFence) || format.nonBreakableLines();
+}
+
+struct FormatRange {
+    int position;
+    int length;
+    QTextCharFormat format;
+};
+
+// Applies each range's format in one edit block, so a burst of inline code or
+// image changes relayouts the document once instead of once per range.
+void applyCharFormatRanges(QTextDocument &document, const QList<FormatRange> &ranges) {
+    if (ranges.isEmpty())
+        return;
+
+    QTextCursor edit(&document);
+    edit.beginEditBlock();
+    for (const FormatRange &range : ranges) {
+        QTextCursor cursor(&document);
+        cursor.setPosition(range.position);
+        cursor.setPosition(range.position + range.length, QTextCursor::KeepAnchor);
+        cursor.mergeCharFormat(range.format);
+    }
+    edit.endEditBlock();
 }
 
 } // namespace
@@ -220,14 +243,20 @@ void MarkdownView::setScrollY(qreal y) {
     emit scrollYChanged();
 }
 
+// Maps this item's coordinates into the document: the reading column is
+// centered, and the scroll offset moves the document under the viewport.
+QPointF MarkdownView::documentPoint(qreal x, qreal y) const {
+    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
+    return QPointF(x - left, y - m_topMargin + m_scrollY);
+}
+
 // Turns a point in this item into the nearest character position in the
 // document. Points outside the text (in a margin, or above/below it) clamp to
 // the closest edge, so dragging past the end keeps extending the selection.
 int MarkdownView::positionAt(qreal x, qreal y) const {
     ensureUpToDate();
-    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
     const qreal documentHeight = qMax<qreal>(1, m_document.size().height());
-    QPointF point(x - left, y - m_topMargin + m_scrollY);
+    QPointF point = documentPoint(x, y);
     point.setX(qBound<qreal>(0, point.x(), qMax<qreal>(0, m_columnWidth - 1)));
     point.setY(qBound<qreal>(0, point.y(), documentHeight - 1));
 
@@ -241,8 +270,7 @@ int MarkdownView::positionAt(qreal x, qreal y) const {
 // the point is outside the reading column or over ordinary text.
 QString MarkdownView::linkAt(qreal x, qreal y) const {
     ensureUpToDate();
-    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
-    const QPointF point(x - left, y - m_topMargin + m_scrollY);
+    const QPointF point = documentPoint(x, y);
     if (point.x() < 0 || point.x() > m_columnWidth || point.y() < 0
             || point.y() > m_document.size().height())
         return QString();
@@ -500,7 +528,9 @@ void MarkdownView::styleDocument() const {
         // Qt's importer gives links a fixed blue; take the theme's color.
         // Inline code outside a fence gets the same panel shade as tables so
         // it stays distinct even when prose already uses a monospace font.
-        QList<QPair<int, int>> inlineCode;
+        QList<FormatRange> inlineCode;
+        QTextCharFormat codeFormat;
+        codeFormat.setBackground(header);
         for (auto it = block.begin(); !it.atEnd(); ++it) {
             const QTextFragment fragment = it.fragment();
             if (!fragment.isValid())
@@ -516,18 +546,9 @@ void MarkdownView::styleDocument() const {
                 cursor.mergeCharFormat(linkFormat);
             }
             if (!code && fragment.charFormat().fontFixedPitch())
-                inlineCode.append(qMakePair(fragment.position(), fragment.length()));
+                inlineCode.append({fragment.position(), fragment.length(), codeFormat});
         }
-        if (!inlineCode.isEmpty()) {
-            QTextCharFormat codeFormat;
-            codeFormat.setBackground(header);
-            for (const auto &range : inlineCode) {
-                QTextCursor cursor(block);
-                cursor.setPosition(range.first);
-                cursor.setPosition(range.first + range.second, QTextCursor::KeepAnchor);
-                cursor.mergeCharFormat(codeFormat);
-            }
-        }
+        applyCharFormatRanges(m_document, inlineCode);
 
         qreal top = 0;
         qreal bottom = 0.8 * em;
@@ -576,7 +597,7 @@ void MarkdownView::styleDocument() const {
 
         // The view already supplies the page's top margin, so the first
         // element should not add a heading's worth of space above it.
-        if (firstContentBlock && !empty) {
+        if (firstContentBlock && (!empty || code || rule)) {
             top = 0;
             firstContentBlock = false;
         }
@@ -617,12 +638,7 @@ QSizeF MarkdownView::naturalImageSize(const QString &name) const {
 // reading column. The natural sizes are cached, so a width change only
 // re-clamps the formats and never parses the Markdown again.
 void MarkdownView::clampImages() const {
-    struct PendingImage {
-        int position;
-        int length;
-        QTextImageFormat format;
-    };
-    QList<PendingImage> pending;
+    QList<FormatRange> pending;
     for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
         for (auto it = block.begin(); !it.atEnd(); ++it) {
             const QTextFragment fragment = it.fragment();
@@ -642,18 +658,7 @@ void MarkdownView::clampImages() const {
             pending.append({fragment.position(), fragment.length(), image});
         }
     }
-    if (pending.isEmpty())
-        return;
-
-    QTextCursor edit(&m_document);
-    edit.beginEditBlock();
-    for (const PendingImage &image : pending) {
-        QTextCursor cursor(&m_document);
-        cursor.setPosition(image.position);
-        cursor.setPosition(image.position + image.length, QTextCursor::KeepAnchor);
-        cursor.mergeCharFormat(image.format);
-    }
-    edit.endEditBlock();
+    applyCharFormatRanges(m_document, pending);
 }
 
 void MarkdownView::paint(QPainter *painter) {
