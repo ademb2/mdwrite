@@ -132,6 +132,7 @@ private:
     bool isSafeLinkForTest(const QString &href) const;
 
     QFont documentFont() const;
+    QPointF documentPoint(qreal x, qreal y) const;
     int positionAt(qreal x, qreal y) const;
     void scheduleRebuild();
     void flushRebuild();

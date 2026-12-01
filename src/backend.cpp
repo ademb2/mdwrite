@@ -483,6 +483,7 @@ void Backend::openOrStartFile(const QUrl &requestedUrl) {
     watchCurrentFile();
     setModified(false);
     setStatus(tr("New file %1").arg(fileName()));
+    emit newFileStarted();
 }
 
 void Backend::reloadFromDisk() {
