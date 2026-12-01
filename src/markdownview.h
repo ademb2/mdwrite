@@ -3,7 +3,8 @@
 #include <QColor>
 #include <QFont>
 #include <QHash>
-#include <QQuickPaintedItem>
+#include <QImage>
+#include <QQuickItem>
 #include <QSizeF>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -11,11 +12,13 @@
 
 void registerMdwriteTypes();
 
+class QSGNode;
+
 // Paints a Markdown document as rendered rich text: real headings, bold and
 // italic, tables with borders, lists, quotes and images. It draws only the
 // visible part of the document, so the editor's own Flickable can scroll it
 // without allocating a texture the height of the whole document.
-class MarkdownView : public QQuickPaintedItem {
+class MarkdownView : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(QString text READ text WRITE setText NOTIFY textChanged)
     Q_PROPERTY(QUrl baseUrl READ baseUrl WRITE setBaseUrl NOTIFY baseUrlChanged)
@@ -99,8 +102,6 @@ public:
     Q_INVOKABLE QString linkAt(qreal x, qreal y) const;
     Q_INVOKABLE bool openLink(const QString &href) const;
 
-    void paint(QPainter *painter) override;
-
 signals:
     void textChanged();
     void baseUrlChanged();
@@ -114,7 +115,10 @@ signals:
     void selectionChanged();
 
 protected:
+    void updatePolish() override;
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    void itemChange(ItemChange change, const ItemChangeData &value) override;
 
 private:
     friend class MdwriteTest;
@@ -131,11 +135,15 @@ private:
     // launch a browser or mail client.
     bool isSafeLinkForTest(const QString &href) const;
 
+    QImage frameImageForTest() const { return m_frameImage; }
+
     QFont documentFont() const;
     QPointF documentPoint(qreal x, qreal y) const;
     int positionAt(qreal x, qreal y) const;
     void scheduleRebuild();
     void flushRebuild();
+    void requestRepaint();
+    void renderFrame();
     void ensureUpToDate() const;
     void updateContentHeight() const;
     void notifyContentHeightChanged();
@@ -175,4 +183,8 @@ private:
     mutable bool m_contentHeightNotifyPending = false;
     mutable bool m_readingContentHeight = false;
     mutable bool m_rebuilding = false;
+    QImage m_frameImage;
+    bool m_frameDirty = true;
+    bool m_textureDirty = false;
+    bool m_polishing = false;
 };

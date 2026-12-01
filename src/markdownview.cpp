@@ -9,6 +9,9 @@
 #include <QList>
 #include <QPainter>
 #include <QPalette>
+#include <QQuickWindow>
+#include <QSGSimpleTextureNode>
+#include <QSGTexture>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -17,6 +20,8 @@
 #include <QTextFrame>
 #include <QTextImageFormat>
 #include <QTextTable>
+#include <QThread>
+#include <QtMath>
 #include <QtQml>
 
 void registerMdwriteTypes() {
@@ -87,9 +92,8 @@ void applyCharFormatRanges(QTextDocument &document, const QList<FormatRange> &ra
 } // namespace
 
 MarkdownView::MarkdownView(QQuickItem *parent)
-    : QQuickPaintedItem(parent) {
-    setAntialiasing(true);
-    setOpaquePainting(false);
+    : QQuickItem(parent) {
+    setFlag(ItemHasContents, true);
 }
 
 void MarkdownView::setText(const QString &text) {
@@ -194,7 +198,7 @@ void MarkdownView::setSelectionColor(const QColor &color) {
     // The document layout paints the highlight, so only the next frame needs
     // to know about a new selection color.
     m_selectionColor = color;
-    update();
+    requestRepaint();
     emit selectionColorsChanged();
 }
 
@@ -203,7 +207,7 @@ void MarkdownView::setSelectionTextColor(const QColor &color) {
         return;
 
     m_selectionTextColor = color;
-    update();
+    requestRepaint();
     emit selectionColorsChanged();
 }
 
@@ -229,7 +233,7 @@ void MarkdownView::setTopMargin(qreal margin) {
     // height the rebuild immediately replaces; let it compute the height once.
     if (!m_markdownDirty && !m_styleDirty && !m_layoutDirty)
         updateContentHeight();
-    update();
+    requestRepaint();
     emit topMarginChanged();
 }
 
@@ -239,7 +243,7 @@ void MarkdownView::setScrollY(qreal y) {
         return;
 
     m_scrollY = y;
-    update();
+    requestRepaint();
     emit scrollYChanged();
 }
 
@@ -306,7 +310,7 @@ void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
                                        QTextCursor::KeepAnchor);
         m_selectionAnchor = m_selectionCursor.anchor();
     }
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
@@ -319,7 +323,7 @@ void MarkdownView::extendSelection(qreal x, qreal y) {
     cursor.setPosition(m_selectionAnchor);
     cursor.setPosition(positionAt(x, y), QTextCursor::KeepAnchor);
     m_selectionCursor = cursor;
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
@@ -328,7 +332,7 @@ void MarkdownView::selectAll() {
     m_selectionCursor = QTextCursor(&m_document);
     m_selectionCursor.select(QTextCursor::Document);
     m_selectionAnchor = 0;
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
@@ -338,7 +342,7 @@ void MarkdownView::clearSelection() {
         return;
 
     m_selectionCursor = QTextCursor();
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
@@ -362,11 +366,79 @@ void MarkdownView::scheduleRebuild() {
 
     m_rebuildQueued = true;
     QMetaObject::invokeMethod(this, &MarkdownView::flushRebuild, Qt::QueuedConnection);
+    requestRepaint();
 }
 
 void MarkdownView::flushRebuild() {
     m_rebuildQueued = false;
     ensureUpToDate();
+}
+
+void MarkdownView::requestRepaint() {
+    m_frameDirty = true;
+    if (!m_polishing)
+        polish();
+}
+
+// Renders the visible part of the document into an image on the GUI thread.
+// updatePaintNode() can only upload that image, because the render thread must
+// never touch the QTextDocument or its layout.
+void MarkdownView::renderFrame() {
+    if (QThread::currentThread() != thread()) {
+        Q_ASSERT(false);
+        return;
+    }
+
+    if (m_text.isEmpty() || width() <= 0 || height() <= 0) {
+        m_frameImage = QImage();
+        return;
+    }
+
+    const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : qreal(1.0);
+    const QSize pixelSize(qMax(1, qCeil(width() * dpr)),
+                          qMax(1, qCeil(height() * dpr)));
+    if (m_frameImage.size() != pixelSize
+            || m_frameImage.format() != QImage::Format_ARGB32_Premultiplied) {
+        m_frameImage = QImage(pixelSize, QImage::Format_ARGB32_Premultiplied);
+    }
+    m_frameImage.setDevicePixelRatio(dpr);
+    m_frameImage.fill(Qt::transparent);
+
+    QPainter painter(&m_frameImage);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.translate(qMax<qreal>(0, (width() - m_columnWidth) / 2.0),
+                      m_topMargin - m_scrollY);
+
+    QAbstractTextDocumentLayout::PaintContext context;
+    context.palette.setColor(QPalette::Text, m_textColor);
+    QColor link = m_accentColor.isValid() ? m_accentColor : m_textColor;
+    // A dark accent on a dark page is unreadable; lift it while keeping the
+    // theme's hue.
+    if (m_backgroundColor.lightnessF() < 0.5 && link.lightnessF() < 0.45)
+        link = link.lighter(150);
+    context.palette.setColor(QPalette::Link, link);
+    context.palette.setColor(QPalette::LinkVisited, link);
+    if (m_selectionCursor.hasSelection()) {
+        // The document layout paints selection backgrounds for us. A theme
+        // may leave either colour unset, so fall back to the link tint and the
+        // page text instead of painting an invalid brush.
+        QAbstractTextDocumentLayout::Selection selection;
+        selection.cursor = m_selectionCursor;
+        QColor highlight = m_selectionColor.isValid() ? m_selectionColor : link;
+        if (!m_selectionColor.isValid())
+            highlight.setAlphaF(0.3);
+        QTextCharFormat format;
+        format.setBackground(highlight);
+        format.setForeground(m_selectionTextColor.isValid() ? m_selectionTextColor
+                                                            : m_textColor);
+        selection.format = format;
+        context.selections.append(selection);
+    }
+    // In document coordinates, the part of the page the viewport shows.
+    context.clip = QRectF(0, m_scrollY - m_topMargin, m_columnWidth, height());
+    m_document.documentLayout()->draw(&painter, context);
 }
 
 // Applies every pending stage in dependency order. Property setters only mark
@@ -375,6 +447,10 @@ void MarkdownView::flushRebuild() {
 // calls this first, keeping the exposed state synchronous for callers and
 // tests even before the queued call runs.
 void MarkdownView::ensureUpToDate() const {
+    if (QThread::currentThread() != thread()) {
+        Q_ASSERT(false);
+        return;
+    }
     if (m_rebuilding || (!m_markdownDirty && !m_styleDirty && !m_layoutDirty))
         return;
 
@@ -417,7 +493,7 @@ void MarkdownView::ensureUpToDate() const {
     m_rebuilding = false;
     updateContentHeight();
     MarkdownView *self = const_cast<MarkdownView *>(this);
-    self->update();
+    self->requestRepaint();
     if (selectionCleared)
         self->selectionChanged();
 }
@@ -661,50 +737,87 @@ void MarkdownView::clampImages() const {
     applyCharFormatRanges(m_document, pending);
 }
 
-void MarkdownView::paint(QPainter *painter) {
-    ensureUpToDate();
-    if (m_text.isEmpty())
+void MarkdownView::updatePolish() {
+    if (!isVisible())
         return;
 
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setRenderHint(QPainter::TextAntialiasing, true);
-    painter->save();
-    painter->translate(qMax<qreal>(0, (width() - m_columnWidth) / 2.0),
-                       m_topMargin - m_scrollY);
-
-    QAbstractTextDocumentLayout::PaintContext context;
-    context.palette.setColor(QPalette::Text, m_textColor);
-    QColor link = m_accentColor.isValid() ? m_accentColor : m_textColor;
-    // A dark accent on a dark page is unreadable; lift it while keeping the
-    // theme's hue.
-    if (m_backgroundColor.lightnessF() < 0.5 && link.lightnessF() < 0.45)
-        link = link.lighter(150);
-    context.palette.setColor(QPalette::Link, link);
-    context.palette.setColor(QPalette::LinkVisited, link);
-    if (m_selectionCursor.hasSelection()) {
-        // The document layout paints selection backgrounds for us. A theme
-        // may leave either colour unset, so fall back to the link tint and the
-        // page text instead of painting an invalid brush.
-        QAbstractTextDocumentLayout::Selection selection;
-        selection.cursor = m_selectionCursor;
-        QColor highlight = m_selectionColor.isValid() ? m_selectionColor : link;
-        if (!m_selectionColor.isValid())
-            highlight.setAlphaF(0.3);
-        QTextCharFormat format;
-        format.setBackground(highlight);
-        format.setForeground(m_selectionTextColor.isValid() ? m_selectionTextColor
-                                                            : m_textColor);
-        selection.format = format;
-        context.selections.append(selection);
+    m_polishing = true;
+    ensureUpToDate();
+    if (m_frameDirty) {
+        renderFrame();
+        m_frameDirty = false;
+        m_textureDirty = true;
+        update();
     }
-    // In document coordinates, the part of the page the viewport shows.
-    context.clip = QRectF(0, m_scrollY - m_topMargin, m_columnWidth, height());
-    m_document.documentLayout()->draw(painter, context);
-    painter->restore();
+    m_polishing = false;
+}
+
+QSGNode *MarkdownView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
+    if (m_frameImage.isNull() || width() <= 0 || height() <= 0 || !window()) {
+        delete oldNode;
+        m_textureDirty = false;
+        return nullptr;
+    }
+
+    auto *node = static_cast<QSGSimpleTextureNode *>(oldNode);
+    const bool created = !node;
+    if (created) {
+        node = new QSGSimpleTextureNode;
+        node->setOwnsTexture(true);
+        node->setFiltering(QSGTexture::Linear);
+    }
+
+    if (created || m_textureDirty) {
+        QSGTexture *texture = window()->createTextureFromImage(
+            m_frameImage, QQuickWindow::TextureHasAlphaChannel);
+        if (!texture) {
+            if (created)
+                delete node;
+            else
+                delete oldNode;
+            return nullptr;
+        }
+        node->setTexture(texture);
+        m_textureDirty = false;
+    }
+
+    const qreal dpr = m_frameImage.devicePixelRatio() > 0
+        ? m_frameImage.devicePixelRatio()
+        : qreal(1.0);
+    const QRectF targetRect = boundingRect();
+    const QRectF sourceRect(0, 0,
+                            qMin<qreal>(m_frameImage.width(), targetRect.width() * dpr),
+                            qMin<qreal>(m_frameImage.height(), targetRect.height() * dpr));
+    node->setRect(targetRect);
+    node->setSourceRect(sourceRect);
+    return node;
 }
 
 void MarkdownView::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
-    QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size())
-        update();
+        requestRepaint();
+}
+
+void MarkdownView::itemChange(ItemChange change, const ItemChangeData &value) {
+    QQuickItem::itemChange(change, value);
+    if (change == ItemVisibleHasChanged) {
+        if (value.boolValue) {
+            requestRepaint();
+        } else {
+            m_frameImage = QImage();
+            m_frameDirty = true;
+            m_textureDirty = true;
+        }
+    } else if (change == ItemDevicePixelRatioHasChanged) {
+        requestRepaint();
+    } else if (change == ItemSceneChange) {
+        if (value.window != nullptr) {
+            requestRepaint();
+        } else {
+            m_frameImage = QImage();
+            m_frameDirty = true;
+            m_textureDirty = true;
+        }
+    }
 }

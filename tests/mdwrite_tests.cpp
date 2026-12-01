@@ -162,6 +162,31 @@ private:
     QtMessageHandler m_previous = nullptr;
 };
 
+// Counts warnings and critical messages while it is alive, forwarding
+// everything to the previous handler so test output stays intact.
+class WarningCounter {
+public:
+    WarningCounter() {
+        s_count = 0;
+        m_previous = qInstallMessageHandler(handle);
+        s_previous = m_previous;
+    }
+    ~WarningCounter() { qInstallMessageHandler(m_previous); }
+    int count() const { return s_count; }
+
+private:
+    static void handle(QtMsgType type, const QMessageLogContext &context,
+                       const QString &message) {
+        if (type == QtWarningMsg || type == QtCriticalMsg)
+            ++s_count;
+        if (s_previous)
+            s_previous(type, context, message);
+    }
+    static inline int s_count = 0;
+    static inline QtMessageHandler s_previous = nullptr;
+    QtMessageHandler m_previous = nullptr;
+};
+
 // Omawrite's sources, beside the tests.
 static QString sourceFolder() {
     return QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
@@ -1587,6 +1612,82 @@ private slots:
         view.setColumnWidth(300);
         QCOMPARE(view.parseCountForTest(), parsed + 1);
         QVERIFY(view.property("hasSelection").toBool());
+    }
+
+    void viewRendersItsFrameOnTheGuiThread() {
+        MarkdownView view;
+        view.setWidth(480);
+        view.setHeight(320);
+        view.setColumnWidth(420);
+        view.setText(QStringLiteral("# Title\n\nSome **bold** text and `code`.\n"));
+        view.setTextColor(QColor(QStringLiteral("#101010")));
+        view.setAccentColor(QColor(QStringLiteral("#112233")));
+        view.setHeaderColor(QColor(QStringLiteral("#eeeeee")));
+
+        // Polish renders the frame on the GUI thread without any paint node
+        // or scene graph involvement, and the burst still parses only once.
+        view.updatePolish();
+        const QImage frame = view.frameImageForTest();
+        QVERIFY(!frame.isNull());
+        QCOMPARE(frame.format(), QImage::Format_ARGB32_Premultiplied);
+        QVERIFY(frame.width() >= view.width());
+        QVERIFY(frame.height() >= view.height());
+
+        bool painted = false;
+        for (int y = 0; y < frame.height() && !painted; ++y) {
+            const auto *line = reinterpret_cast<const QRgb *>(frame.constScanLine(y));
+            for (int x = 0; x < frame.width(); ++x) {
+                if (qAlpha(line[x]) != 0) {
+                    painted = true;
+                    break;
+                }
+            }
+        }
+        QVERIFY(painted);
+        QCOMPARE(view.parseCountForTest(), 1);
+
+        // Empty text has no frame to upload.
+        view.setText(QString());
+        view.updatePolish();
+        QVERIFY(view.frameImageForTest().isNull());
+
+        // A hidden view drops the frame as well, so no stale pixels survive.
+        view.setText(QStringLiteral("visible again\n"));
+        view.updatePolish();
+        QVERIFY(!view.frameImageForTest().isNull());
+        view.setVisible(false);
+        QVERIFY(view.frameImageForTest().isNull());
+    }
+
+    void viewRendersThroughTheSceneGraphWithoutWarnings() {
+        QQuickWindow window;
+        window.resize(480, 360);
+        auto *view = new MarkdownView(window.contentItem());
+        view->setWidth(480);
+        view->setHeight(360);
+        view->setColumnWidth(420);
+        view->setTopMargin(42);
+
+        WarningCounter warnings;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // A filled file or view-mode switch delivers text before the queued
+        // rebuild and the next sync, which is where the render thread used to
+        // touch the document. It must render cleanly through the scene graph.
+        view->setText(QStringLiteral(
+            "# Title\n\nSome **bold** text and a [link](https://example.com).\n\n"
+            "- one\n- two\n\n```\ncode\n```\n"));
+        QTRY_VERIFY(!view->frameImageForTest().isNull());
+        QTRY_COMPARE(view->parseCountForTest(), 1);
+        QCOMPARE(warnings.count(), 0);
+
+        // Replacing and then clearing the document stays clean too.
+        view->setText(QStringLiteral("plain\n"));
+        QTRY_VERIFY(!view->frameImageForTest().isNull());
+        view->setText(QString());
+        QTRY_VERIFY(view->frameImageForTest().isNull());
+        QCOMPARE(warnings.count(), 0);
     }
 
     void viewAccessorsRemainConst() {
