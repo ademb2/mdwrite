@@ -657,7 +657,7 @@ private slots:
         QVERIFY(!document->isUndoAvailable());
     }
 
-    void opensFilledFilesInViewAndEmptyFilesInEdit() {
+    void opensFilesInEditModeAndTogglesView() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
         QTemporaryDir directory;
@@ -695,24 +695,132 @@ private slots:
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(!view->property("visible").toBool());
 
-        // Opening a filled file shows it rendered.
+        // Opening a filled file also starts ready to write.
         backend.open(QUrl::fromLocalFile(filledPath));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(editor->property("enabled").toBool());
+        QVERIFY(!view->property("visible").toBool());
+
+        // The mode button shows the rendered view.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
         QVERIFY(view->property("visible").toBool());
         QVERIFY(!editor->property("enabled").toBool());
         QCOMPARE(view->property("text").toString(), QString::fromUtf8(contents));
         QVERIFY(view->property("contentHeight").toDouble() > 0);
 
-        // The mode button returns to editing.
+        // And returns to editing.
         QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(editor->property("enabled").toBool());
         QVERIFY(!view->property("visible").toBool());
 
-        // An empty file is a blank page, not a rendered one.
+        // An empty file is a blank page even when opened from the view.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        QVERIFY(!window->property("editMode").toBool());
         backend.open(QUrl::fromLocalFile(emptyPath));
         QVERIFY(window->property("editMode").toBool());
+        QVERIFY(editor->property("enabled").toBool());
         QVERIFY(!view->property("visible").toBool());
+    }
+
+    void reloadingKeepsViewModeAndOpeningAnotherFileReturnsToEdit() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString firstPath = directory.filePath(QStringLiteral("first.md"));
+        const QByteArray firstContents("# First\n\nSome text.\n");
+        QFile first(firstPath);
+        QVERIFY(first.open(QIODevice::WriteOnly));
+        QCOMPARE(first.write(firstContents), qint64(firstContents.size()));
+        first.close();
+
+        const QString secondPath = directory.filePath(QStringLiteral("second.md"));
+        const QByteArray secondContents("# Second\n\nOther text.\n");
+        QFile second(secondPath);
+        QVERIFY(second.open(QIODevice::WriteOnly));
+        QCOMPARE(second.write(secondContents), qint64(secondContents.size()));
+        second.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(view);
+
+        // Reloading the file already on screen keeps the reader in view mode.
+        backend.open(QUrl::fromLocalFile(firstPath));
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        QVERIFY(!window->property("editMode").toBool());
+        backend.reloadFromDisk();
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QCOMPARE(view->property("text").toString(), QString::fromUtf8(firstContents));
+
+        // Opening a different filled file starts ready to write.
+        backend.open(QUrl::fromLocalFile(secondPath));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+
+        // A reload that leaves the file empty returns to editing.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        QVERIFY(!window->property("editMode").toBool());
+        QFile truncated(secondPath);
+        QVERIFY(truncated.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        truncated.close();
+        backend.reloadFromDisk();
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(!view->property("visible").toBool());
+    }
+
+    void switchingToViewClosesSearch() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("# Title\n"), qint64(8));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(view);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("searchOpen").toBool());
+        QVERIFY(window->property("replaceOpen").toBool());
+
+        // The search bar would otherwise float over the document it cannot
+        // act on, so entering view mode closes it.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QVERIFY(!window->property("searchOpen").toBool());
+        QVERIFY(!window->property("replaceOpen").toBool());
     }
 
     void viewModeSelectsAllAndCopies() {
@@ -743,6 +851,8 @@ private slots:
         QVERIFY(view);
 
         backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
         QVERIFY(!view->property("hasSelection").toBool());
 

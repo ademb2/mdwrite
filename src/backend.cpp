@@ -405,12 +405,14 @@ void Backend::open(const QUrl &url) {
         return;
     }
     const DecodedFile decoded = decodeFileContents(raw);
+    // The URL names the file whose text follows, so the view can resolve
+    // relative links and images as soon as the new text arrives.
+    setFileUrl(url);
     loadDocumentText(decoded.text);
     emit fileOpened();
     clearRecovery();
     setKnownFileContents(decoded.contents, decoded.text);
     m_autoSaveSuspended = false;
-    setFileUrl(url);
     watchCurrentFile();
     setModified(false);
     if (decoded.savesUnchanged) {
