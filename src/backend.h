@@ -132,6 +132,9 @@ signals:
     void saveDialogRequested(const QUrl &suggestedUrl);
     void saveSucceeded();
     void fileOpened();
+    // A file named on the command line may not exist yet; the window still
+    // represents that path, so a later reload is the same document.
+    void newFileStarted();
     void documentSnapshotChanged();
     void externalChangeDetected(bool deleted, bool locallyModified);
 

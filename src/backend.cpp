@@ -357,9 +357,12 @@ void Backend::attachDocument(QObject *textDocument) {
 
     connect(m_document, &QTextDocument::contentsChange, this,
             [this](int position, int, int charsAdded) {
-                emit documentSnapshotChanged();
+                // Loading inserts the text under m_loading and then announces
+                // the finished document itself. Typography passes only change
+                // formats, which the rendered view does not need to re-read.
                 if (m_formattingTypography || m_loading)
                     return;
+                emit documentSnapshotChanged();
                 m_lastChangePos = position;
                 m_lastChangeAdded = charsAdded;
             });
@@ -405,12 +408,14 @@ void Backend::open(const QUrl &url) {
         return;
     }
     const DecodedFile decoded = decodeFileContents(raw);
+    // The URL names the file whose text follows, so the view can resolve
+    // relative links and images as soon as the new text arrives.
+    setFileUrl(url);
     loadDocumentText(decoded.text);
     emit fileOpened();
     clearRecovery();
     setKnownFileContents(decoded.contents, decoded.text);
     m_autoSaveSuspended = false;
-    setFileUrl(url);
     watchCurrentFile();
     setModified(false);
     if (decoded.savesUnchanged) {
@@ -478,6 +483,7 @@ void Backend::openOrStartFile(const QUrl &requestedUrl) {
     watchCurrentFile();
     setModified(false);
     setStatus(tr("New file %1").arg(fileName()));
+    emit newFileStarted();
 }
 
 void Backend::reloadFromDisk() {

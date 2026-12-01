@@ -39,9 +39,13 @@ ApplicationWindow {
         Math.max(0, width - 48))
     property bool closeConfirmed: false
     // Edit shows the Markdown source; view shows it rendered (tables,
-    // headings, images). New documents start in edit; opened non-empty files
-    // start in view.
+    // headings, images). Existing filled files open in view so they can be
+    // read immediately; new windows and empty files open in edit.
     property bool editMode: true
+    // The file whose onFileOpened has already run, so a reload of that file
+    // can keep the mode and scroll position the writer chose while a newly
+    // opened file starts as a rendered page at the top.
+    property url openedFileUrl
     property bool searchOpen: false
     property bool searchUpdating: false
     property bool searchReplacing: false
@@ -52,6 +56,161 @@ ApplicationWindow {
     property bool replaceOpen: false
     property bool awaitingPendingSave: false
     property int lastWindowVisibility: Window.Windowed
+
+    // Chromium's wheel physics (cc::ScrollOffsetAnimationCurve), shared by the
+    // editor and the rendered view: each notch moves 3 lines of 40px towards a
+    // running target, the animation gets shorter as the outstanding distance
+    // grows, and a notch landing mid-animation carries the current velocity
+    // into the new curve, so sustained spinning keeps picking up speed.
+    component SmoothWheelScroll: FrameAnimation {
+        id: wheelScroll
+        property Flickable flick
+        property real wheelStep: 0
+        property real textScale: 1
+        running: false
+
+        property real startY: 0
+        property real targetY: 0
+        property real duration: 0.2
+        // Cubic bezier easing; ease-in-out (0.42, 0, 0.58, 1) for a fresh
+        // scroll, with y1 tilted on retarget so the curve's initial slope
+        // matches the velocity it inherits.
+        property real cx1: 0.42
+        property real cy1: 0
+        readonly property real cx2: 0.58
+        readonly property real cy2: 1
+
+        onTriggered: {
+            var x = elapsedTime / duration;
+            if (x >= 1) {
+                flick.contentY = snapToPixel(targetY);
+                stop();
+                return;
+            }
+            flick.contentY = snapToPixel(
+                startY + (targetY - startY) * curveY(solveCurve(x)));
+        }
+
+        function begin(from, to, dur, slope) {
+            startY = from;
+            targetY = to;
+            duration = dur;
+            cx1 = 0.42;
+            cy1 = 0.42 * Math.max(-1000, Math.min(1000, slope));
+            restart();
+        }
+
+        function retarget(newTarget) {
+            var s = solveCurve(Math.min(1, elapsedTime / duration));
+            var pos = startY + (targetY - startY) * curveY(s);
+            var delta = newTarget - pos;
+            if (Math.abs(delta) < 0.5) {
+                flick.contentY = newTarget;
+                stop();
+                return;
+            }
+
+            var velocity = curveDY(s) / Math.max(1e-6, curveDX(s))
+                * (targetY - startY) / duration;
+            var dur = wheelDuration(delta);
+            // When already moving faster than the eased curve would, bound
+            // the duration by the time to target at the current velocity;
+            // the 2.5x covers the ease-out tail.
+            if (velocity !== 0 && delta / velocity > 0)
+                dur = Math.min(dur, delta / velocity * 2.5);
+            begin(pos, newTarget, dur, velocity * dur / delta);
+        }
+
+        // Cubic bezier through (0,0), (cx1,cy1), (cx2,cy2), (1,1),
+        // evaluated by Newton-solving the curve parameter from x.
+        function curveX(s) { return 3 * s * (1 - s) * ((1 - s) * cx1 + s * cx2) + s * s * s; }
+        function curveY(s) { return 3 * s * (1 - s) * ((1 - s) * cy1 + s * cy2) + s * s * s; }
+        function curveDX(s) { return 3 * (1 - s) * (1 - s) * cx1 + 6 * (1 - s) * s * (cx2 - cx1) + 3 * s * s * (1 - cx2); }
+        function curveDY(s) { return 3 * (1 - s) * (1 - s) * cy1 + 6 * (1 - s) * s * (cy2 - cy1) + 3 * s * s * (1 - cy2); }
+
+        function solveCurve(x) {
+            var s = x;
+            for (var i = 0; i < 8; ++i) {
+                var error = curveX(s) - x;
+                if (Math.abs(error) < 0.001)
+                    break;
+                var d = curveDX(s);
+                if (Math.abs(d) < 1e-6)
+                    break;
+                s = Math.max(0, Math.min(1, s - error / d));
+            }
+            return s;
+        }
+
+        function maxContentY() {
+            return Math.max(0, flick.contentHeight - flick.height);
+        }
+
+        function clamp(y) {
+            return Math.max(0, Math.min(maxContentY(), y));
+        }
+
+        // Whole device pixels keep natively hinted glyphs from re-rasterizing
+        // mid-animation, which reads as shimmer.
+        function snapToPixel(y) {
+            return Math.round(y * Screen.devicePixelRatio) / Screen.devicePixelRatio;
+        }
+
+        // Chromium's inverse-delta duration: 200ms for a single notch,
+        // ramping down to 100ms once 480px are outstanding.
+        function wheelDuration(delta) {
+            var pixels = Math.abs(delta) / textScale;
+            return Math.max(6, Math.min(12, 14 - pixels / 60)) / 60;
+        }
+
+        function scrollByWheel(wheel) {
+            // High-resolution wheels report fractional notches; feed those
+            // through the same animated path, like Chromium does for every
+            // wheel-source event.
+            var notches = wheel.angleDelta.y / 120;
+            if (notches === 0)
+                return;
+
+            if (running) {
+                retarget(clamp(targetY - notches * wheelStep));
+                return;
+            }
+
+            var target = clamp(flick.contentY - notches * wheelStep);
+            if (target !== flick.contentY)
+                begin(flick.contentY, target, wheelDuration(target - flick.contentY), 0);
+        }
+    }
+
+    // A tooltip that names the link under the pointer, shared by the source
+    // editor and the rendered view.
+    component LinkToolTip: ToolTip {
+        id: linkToolTip
+        property string linkUrl
+        property string labelObjectName
+        property color panelColor
+        property color foregroundColor
+        property string fontFamily
+        property int fontPixelSize: 12
+        property real maxWidth: 0
+
+        visible: linkUrl.length > 0
+        contentItem: Label {
+            objectName: linkToolTip.labelObjectName
+            // A destination is document text; AutoText would render one that
+            // looks like HTML instead of showing it.
+            textFormat: Text.PlainText
+            text: linkToolTip.linkUrl
+            color: linkToolTip.foregroundColor
+            font.family: linkToolTip.fontFamily
+            font.pixelSize: linkToolTip.fontPixelSize
+            elide: Text.ElideMiddle
+        }
+        background: Rectangle {
+            color: linkToolTip.panelColor
+        }
+        width: Math.min(implicitWidth, linkToolTip.maxWidth)
+    }
 
     onVisibilityChanged: {
         if (visibility !== Window.Hidden && visibility !== Window.Minimized)
@@ -104,10 +263,44 @@ ApplicationWindow {
         return Math.max(1, Math.round(pixels * win.textScale));
     }
 
+    // Ctrl+wheel changes the text size, as it does in a browser. A wheel
+    // notch is a whole step, but a touchpad trickles in pixels, so bank the
+    // fractions and step once a whole one is scrolled. Edit and view share
+    // the bank, so switching modes never loses a partial notch.
+    property real zoomNotches: 0
+
+    function zoomByWheel(wheel) {
+        // Finger scrolling synthesizes an angleDelta too, so pixelDelta is
+        // the one to test first, as in the scrolling handlers.
+        var notches = wheel.pixelDelta.y !== 0
+            ? wheel.pixelDelta.y / 50
+            : wheel.angleDelta.y / 120;
+        if (zoomNotches * notches < 0)
+            zoomNotches = 0;
+
+        zoomNotches += notches;
+        while (zoomNotches >= 1) {
+            backend.increaseTextSize();
+            zoomNotches -= 1;
+        }
+        while (zoomNotches <= -1) {
+            backend.decreaseTextSize();
+            zoomNotches += 1;
+        }
+    }
+
     function toggleFullScreen() {
         win.visibility = win.visibility === Window.FullScreen
             ? Window.Windowed
             : Window.FullScreen;
+    }
+
+    // Keep the reader inside the rendered page after its height changes. A
+    // reload rebuilds the document lazily, so the Flickable can still hold the
+    // old height when the file arrives; its onContentHeightChanged handler
+    // clamps again once the new height lands.
+    function clampViewScroll() {
+        viewFlick.clampScroll();
     }
 
     // Switch between the source editor and the rendered view, keeping the
@@ -115,11 +308,15 @@ ApplicationWindow {
     // Flickable shows, so this stays cheap for long documents.
     function setEditMode(edit) {
         edit = !!edit;
+        // Search acts on the editor, which view mode hides, so its bar must
+        // not stay open over the rendered document.
+        if (!edit && win.searchOpen)
+            win.closeSearch();
         if (editMode === edit)
             return;
 
         if (edit) {
-            var viewSpan = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+            var viewSpan = viewFlick.maxContentY();
             var viewRatio = viewSpan > 0 ? viewFlick.contentY / viewSpan : 0;
             editMode = true;
             Qt.callLater(function() {
@@ -137,10 +334,17 @@ ApplicationWindow {
             if (!win.searchOpen)
                 viewFlick.forceActiveFocus();
             Qt.callLater(function() {
-                var viewSpan = Math.max(0, viewFlick.contentHeight - viewFlick.height);
-                viewFlick.contentY = Math.round(editRatio * viewSpan);
+                viewFlick.scrollTo(Math.round(editRatio * viewFlick.maxContentY()));
             });
         }
+    }
+
+    // Return the keyboard to whichever document the writer is looking at.
+    function focusActiveView() {
+        if (win.editMode)
+            editor.forceActiveFocus();
+        else
+            viewFlick.forceActiveFocus();
     }
 
     // Only the search field and the next and previous controls select a
@@ -214,10 +418,7 @@ ApplicationWindow {
         // that holds focus leaves the input method with nothing focused for
         // a moment, and fcitx5 can then miss the next Ctrl+F.
         Qt.inputMethod.reset();
-        if (win.editMode)
-            editor.forceActiveFocus();
-        else
-            viewFlick.forceActiveFocus();
+        win.focusActiveView();
         searchOpen = false;
         searchUpdating = true;
         backend.setSearchHighlight("", -1);
@@ -374,6 +575,10 @@ ApplicationWindow {
         }
 
         function onSaveSucceeded() {
+            // The saved path is the file this window now represents, whether
+            // the save created a new file or moved it with Save As. A later
+            // reload must keep the writer's mode instead of opening it anew.
+            win.openedFileUrl = backend.fileUrl;
             // Only a save the writer chose in the prompt carries out the
             // pending close or open, never an auto-save that lands meanwhile.
             const confirmed = win.awaitingPendingSave;
@@ -382,15 +587,40 @@ ApplicationWindow {
                 win.completePendingAction();
         }
 
+        // A command-line file that does not exist yet starts empty, but the
+        // window already represents its path. Once the file is written,
+        // reloading it is the same document, not a new one.
+        function onNewFileStarted() {
+            win.openedFileUrl = backend.fileUrl;
+        }
+
         // Inserting the file leaves the caret at its end; start at the top.
         function onFileOpened() {
+            const text = backend.documentText();
+            const fileUrl = backend.fileUrl;
+            // A reload of the file already on screen keeps the reader in the
+            // mode and place they chose; a different file opens as a rendered
+            // page at the top.
+            const reloading = win.openedFileUrl === fileUrl;
+            win.openedFileUrl = fileUrl;
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
-            // A filled file opens as a rendered document; an empty one is a
-            // place to start writing. Files named on the command line that do
-            // not exist yet never reach here and stay in edit.
-            win.setEditMode(backend.documentText().trim().length === 0);
-            viewFlick.contentY = 0;
+            // An empty file is a place to start writing, never a rendered
+            // page.
+            if (text.trim().length === 0) {
+                win.setEditMode(true);
+                viewFlick.scrollTo(0);
+            } else if (reloading) {
+                // Keep the writer's mode and, in view mode, their place in
+                // the document. A shorter document clamps when its rebuilt
+                // height reaches the Flickable instead of jumping to the top.
+                if (!win.editMode)
+                    win.clampViewScroll();
+            } else {
+                // A newly opened filled file is a page to read.
+                win.setEditMode(false);
+                viewFlick.scrollTo(0);
+            }
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;
                 win.updateSearch(false);
@@ -495,6 +725,8 @@ ApplicationWindow {
         activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
+
+        onClosed: win.focusActiveView()
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -539,89 +771,14 @@ ApplicationWindow {
 
             // Flickable turns a wheel notch into a flick sized by the small
             // application font, which crawls next to a browser. Reproduce
-            // Chromium's wheel physics instead (cc::ScrollOffsetAnimationCurve):
-            // each notch moves 3 lines of 40px towards a running target, the
-            // animation gets shorter as the outstanding distance grows, and a
-            // notch landing mid-animation carries the current velocity into
-            // the new curve, so sustained spinning keeps picking up speed.
+            // Chromium's wheel physics instead, as the rendered view does.
             readonly property real wheelStep: win.scaledSize(120)
 
-            FrameAnimation {
+            SmoothWheelScroll {
                 id: wheelScroll
-                running: false
-
-                property real startY: 0
-                property real targetY: 0
-                property real duration: 0.2
-                // Cubic bezier easing; ease-in-out (0.42, 0, 0.58, 1) for a
-                // fresh scroll, with y1 tilted on retarget so the curve's
-                // initial slope matches the velocity it inherits.
-                property real cx1: 0.42
-                property real cy1: 0
-                readonly property real cx2: 0.58
-                readonly property real cy2: 1
-
-                onTriggered: {
-                    var x = elapsedTime / duration;
-                    if (x >= 1) {
-                        editorFlick.contentY = editorFlick.snapToPixel(targetY);
-                        stop();
-                        return;
-                    }
-                    editorFlick.contentY = editorFlick.snapToPixel(
-                        startY + (targetY - startY) * curveY(solveCurve(x)));
-                }
-
-                function begin(from, to, dur, slope) {
-                    startY = from;
-                    targetY = to;
-                    duration = dur;
-                    cx1 = 0.42;
-                    cy1 = 0.42 * Math.max(-1000, Math.min(1000, slope));
-                    restart();
-                }
-
-                function retarget(newTarget) {
-                    var s = solveCurve(Math.min(1, elapsedTime / duration));
-                    var pos = startY + (targetY - startY) * curveY(s);
-                    var delta = newTarget - pos;
-                    if (Math.abs(delta) < 0.5) {
-                        editorFlick.contentY = newTarget;
-                        stop();
-                        return;
-                    }
-
-                    var velocity = curveDY(s) / Math.max(1e-6, curveDX(s))
-                        * (targetY - startY) / duration;
-                    var dur = editorFlick.wheelDuration(delta);
-                    // When already moving faster than the eased curve would,
-                    // bound the duration by the time to target at the current
-                    // velocity; the 2.5x covers the ease-out tail.
-                    if (velocity !== 0 && delta / velocity > 0)
-                        dur = Math.min(dur, delta / velocity * 2.5);
-                    begin(pos, newTarget, dur, velocity * dur / delta);
-                }
-
-                // Cubic bezier through (0,0), (cx1,cy1), (cx2,cy2), (1,1),
-                // evaluated by Newton-solving the curve parameter from x.
-                function curveX(s) { return 3 * s * (1 - s) * ((1 - s) * cx1 + s * cx2) + s * s * s; }
-                function curveY(s) { return 3 * s * (1 - s) * ((1 - s) * cy1 + s * cy2) + s * s * s; }
-                function curveDX(s) { return 3 * (1 - s) * (1 - s) * cx1 + 6 * (1 - s) * s * (cx2 - cx1) + 3 * s * s * (1 - cx2); }
-                function curveDY(s) { return 3 * (1 - s) * (1 - s) * cy1 + 6 * (1 - s) * s * (cy2 - cy1) + 3 * s * s * (1 - cy2); }
-
-                function solveCurve(x) {
-                    var s = x;
-                    for (var i = 0; i < 8; ++i) {
-                        var error = curveX(s) - x;
-                        if (Math.abs(error) < 0.001)
-                            break;
-                        var d = curveDX(s);
-                        if (Math.abs(d) < 1e-6)
-                            break;
-                        s = Math.max(0, Math.min(1, s - error / d));
-                    }
-                    return s;
-                }
+                flick: editorFlick
+                wheelStep: editorFlick.wheelStep
+                textScale: win.textScale
             }
 
             WheelHandler {
@@ -651,64 +808,29 @@ ApplicationWindow {
             onMovementStarted: wheelScroll.stop()
             onContentYChanged: editor.hoveredLinkUrl = ""
 
-            // Ctrl+wheel changes the text size, as it does in a browser. A
-            // wheel notch is a whole step, but a touchpad trickles in pixels,
-            // so bank the fractions and step once a whole one is scrolled.
-            property real zoomNotches: 0
-
+            // Ctrl+wheel changes the text size, as it does in a browser. The
+            // banking and stepping live on the window so the rendered view
+            // zooms identically without its own copy of the logic.
             function zoomByWheel(wheel) {
-                // Finger scrolling synthesizes an angleDelta too, so pixelDelta
-                // is the one to test first, as in onWheel.
-                var notches = wheel.pixelDelta.y !== 0
-                    ? wheel.pixelDelta.y / 50
-                    : wheel.angleDelta.y / 120;
-                if (zoomNotches * notches < 0)
-                    zoomNotches = 0;
-
-                zoomNotches += notches;
-                while (zoomNotches >= 1) {
-                    backend.increaseTextSize();
-                    zoomNotches -= 1;
-                }
-                while (zoomNotches <= -1) {
-                    backend.decreaseTextSize();
-                    zoomNotches += 1;
-                }
+                win.zoomByWheel(wheel);
             }
 
             function scrollByWheel(wheel) {
-                // High-resolution wheels report fractional notches; feed
-                // those through the same animated path, like Chromium does
-                // for every wheel-source event.
-                var notches = wheel.angleDelta.y / 120;
-                if (notches === 0)
-                    return;
-
-                if (wheelScroll.running) {
-                    wheelScroll.retarget(clampContentY(wheelScroll.targetY - notches * wheelStep));
-                    return;
-                }
-
-                var target = clampContentY(contentY - notches * wheelStep);
-                if (target !== contentY)
-                    wheelScroll.begin(contentY, target, wheelDuration(target - contentY), 0);
+                wheelScroll.scrollByWheel(wheel);
             }
 
-            // Chromium's inverse-delta duration: 200ms for a single notch,
-            // ramping down to 100ms once 480px are outstanding.
             function wheelDuration(delta) {
-                var pixels = Math.abs(delta) / win.textScale;
-                return Math.max(6, Math.min(12, 14 - pixels / 60)) / 60;
+                return wheelScroll.wheelDuration(delta);
             }
 
             function clampContentY(y) {
-                return Math.max(0, Math.min(Math.max(0, contentHeight - height), y));
+                return wheelScroll.clamp(y);
             }
 
             // Whole device pixels keep natively hinted glyphs from
             // re-rasterizing mid-animation, which reads as shimmer.
             function snapToPixel(y) {
-                return Math.round(y * Screen.devicePixelRatio) / Screen.devicePixelRatio;
+                return wheelScroll.snapToPixel(y);
             }
 
             // Jump to a position, abandoning any wheel animation still running.
@@ -1141,21 +1263,16 @@ ApplicationWindow {
                     onExited: editor.hoveredLinkUrl = ""
                 }
 
-                ToolTip {
-                    visible: editor.hoveredLinkUrl.length > 0
+                LinkToolTip {
+                    linkUrl: editor.hoveredLinkUrl
+                    labelObjectName: "linkTooltipText"
+                    panelColor: win.panelColor
+                    foregroundColor: win.textColor
+                    fontFamily: backend.editorFont
+                    fontPixelSize: win.scaledSize(12)
+                    maxWidth: win.width - 32
                     x: editor.linkHoverX + 12
                     y: editor.linkHoverY + 20
-                    contentItem: Label {
-                        objectName: "linkTooltipText"
-                        // A destination is document text; AutoText would render
-                        // one that looks like HTML instead of showing it.
-                        textFormat: Text.PlainText
-                        text: editor.hoveredLinkUrl
-                        font.family: backend.editorFont
-                        font.pixelSize: win.scaledSize(12)
-                        elide: Text.ElideMiddle
-                    }
-                    width: Math.min(implicitWidth, win.width - 32)
                 }
 
                 Component.onCompleted: {
@@ -1182,7 +1299,10 @@ ApplicationWindow {
             fontPixelSize: win.editorFontPixelSize
             textColor: win.textColor
             backgroundColor: win.pageColor
-            accentColor: win.darkMode ? "#5584aa" : "#2077b2"
+            accentColor: backend.themeAccent
+            headerColor: win.panelColor
+            selectionColor: win.selectionFill
+            selectionTextColor: win.selectionTextColor
             borderColor: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.18)
             columnWidth: win.editorWidth
             topMargin: Math.max(0, Math.max(42, Math.round(win.height * 0.05)) - win.footerHeight)
@@ -1203,12 +1323,94 @@ ApplicationWindow {
             contentWidth: width
             contentHeight: Math.max(height, markdownView.contentHeight)
             boundsBehavior: Flickable.StopAtBounds
+            // The rendered document rebuilds asynchronously, so the new
+            // height may arrive after the reload. Clamp as soon as it does.
+            onContentHeightChanged: if (!win.editMode) win.clampViewScroll()
+            // A tooltip describes the link under the cursor, not the one that
+            // has just scrolled away from it.
+            onContentYChanged: {
+                if (typeof viewSelect !== "undefined" && viewSelect)
+                    viewSelect.clearLinkHover();
+            }
             ScrollBar.vertical: ScrollBar {
+                objectName: "viewScrollBar"
                 policy: ScrollBar.AsNeeded
+                // Wheel scrolling moves contentY directly rather than
+                // flicking the Flickable, so the bar has to be told about
+                // that activity too; linger briefly after the last event.
+                active: hovered || pressed || viewScrollLinger.running
+            }
+
+            // Also lingers after paging through the document from the
+            // keyboard, so the bar shows where the jump landed.
+            Timer {
+                id: viewScrollLinger
+                objectName: "viewScrollLinger"
+                interval: 600
+            }
+
+            SmoothWheelScroll {
+                id: viewWheelScroll
+                flick: viewFlick
+                wheelStep: win.scaledSize(120)
+                textScale: win.textScale
+            }
+
+            // The rendered page owns its scrolling limits, so callers such as
+            // the window, the selection autoscroller and the key handlers do
+            // not each repeat the same clamp arithmetic.
+            function maxContentY() {
+                return viewWheelScroll.maxContentY();
+            }
+
+            function clampScroll() {
+                var maxY = maxContentY();
+                if (contentY > maxY)
+                    contentY = maxY;
+            }
+
+            // Jump to a position, abandoning any wheel animation still running.
+            function scrollTo(y) {
+                viewWheelScroll.stop();
+                contentY = viewWheelScroll.snapToPixel(
+                    Math.max(0, Math.min(maxContentY(), y)));
+            }
+
+            function scrollBy(delta) {
+                scrollTo(contentY + delta);
+            }
+
+            function scrollByWheel(wheel) {
+                viewWheelScroll.scrollByWheel(wheel);
+            }
+
+            // One handler over the whole Flickable, including the scrollbar
+            // strip the selection mouse area leaves uncovered, gives the
+            // rendered view the editor's wheel and Ctrl+wheel behavior.
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: function(wheel) {
+                    if (typeof viewSelect !== "undefined" && viewSelect)
+                        viewSelect.clearLinkHover();
+
+                    if (wheel.modifiers & Qt.ControlModifier) {
+                        win.zoomByWheel(wheel);
+                        wheel.accepted = true;
+                        return;
+                    }
+
+                    viewScrollLinger.restart();
+                    if (wheel.pixelDelta.y !== 0)
+                        viewFlick.scrollBy(-wheel.pixelDelta.y);
+                    else
+                        viewFlick.scrollByWheel(wheel);
+                    wheel.accepted = true;
+                }
             }
 
             Keys.onPressed: function(event) {
-                var commandOnly = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === Qt.ControlModifier;
+                var commandOnly = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === Qt.ControlModifier
+                        && !(event.modifiers & Qt.ShiftModifier);
                 if (commandOnly && event.key === Qt.Key_A) {
                     markdownView.selectAll();
                     event.accepted = true;
@@ -1226,30 +1428,30 @@ ApplicationWindow {
                 }
 
                 var page = Math.max(80, height * 0.85);
-                var maxY = Math.max(0, contentHeight - height);
                 if (event.key === Qt.Key_PageDown) {
-                    contentY = Math.min(maxY, contentY + page);
+                    scrollBy(page);
                 } else if (event.key === Qt.Key_PageUp) {
-                    contentY = Math.max(0, contentY - page);
+                    scrollBy(-page);
                 } else if (event.key === Qt.Key_Down) {
-                    contentY = Math.min(maxY, contentY + win.scaledSize(40));
+                    scrollBy(win.scaledSize(40));
                 } else if (event.key === Qt.Key_Up) {
-                    contentY = Math.max(0, contentY - win.scaledSize(40));
+                    scrollBy(-win.scaledSize(40));
                 } else if (event.key === Qt.Key_Home) {
-                    contentY = 0;
+                    scrollTo(0);
                 } else if (event.key === Qt.Key_End) {
-                    contentY = maxY;
+                    scrollTo(maxContentY());
                 } else {
                     return;
                 }
+                viewScrollLinger.restart();
                 event.accepted = true;
             }
         }
 
         // Selection for the rendered view. It sits above the Flickable so
-        // mouse drags select text instead of scrolling, and forwards wheel
-        // scrolling to the Flickable that owns the scrollbar and contentY.
-        // The right inset leaves the scrollbar reachable.
+        // mouse drags select text instead of scrolling. The right inset leaves
+        // the scrollbar reachable; the Flickable's wheel handler serves both
+        // the page and that strip.
         MouseArea {
             id: viewSelect
             objectName: "viewSelect"
@@ -1261,7 +1463,8 @@ ApplicationWindow {
             visible: !win.editMode
             enabled: !win.editMode
             acceptedButtons: Qt.LeftButton
-            cursorShape: Qt.IBeamCursor
+            hoverEnabled: true
+            cursorShape: hoveredLinkUrl.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor
 
             // Qt's doubleClicked signal arrives after the click's own press
             // and release, which would leave a press-to-release selection.
@@ -1271,6 +1474,30 @@ ApplicationWindow {
             property real lastClickX: 0
             property real lastClickY: 0
             property double lastClickAt: 0
+            property real pressX: 0
+            property real pressY: 0
+            property string hoveredLinkUrl: ""
+            property real linkHoverX: 0
+            property real linkHoverY: 0
+            property real dragX: 0
+            property real dragY: 0
+
+            // Pointer coordinates are mapped through both items so mirrored
+            // layouts cannot shift the link under the cursor.
+            function documentPoint(mouse) {
+                return viewSelect.mapToItem(markdownView, mouse.x, mouse.y);
+            }
+
+            function clearLinkHover() {
+                hoveredLinkUrl = "";
+            }
+
+            function updateLinkHover(mouse) {
+                var point = documentPoint(mouse);
+                linkHoverX = mouse.x;
+                linkHoverY = mouse.y;
+                hoveredLinkUrl = markdownView.linkAt(point.x, point.y);
+            }
 
             function press(mouse) {
                 var now = Date.now();
@@ -1283,39 +1510,112 @@ ApplicationWindow {
                 lastClickAt = now;
                 lastClickX = mouse.x;
                 lastClickY = mouse.y;
-                markdownView.beginSelection(mouse.x, mouse.y, clickCount);
+                pressX = mouse.x;
+                pressY = mouse.y;
+                var point = documentPoint(mouse);
+                markdownView.beginSelection(point.x, point.y, clickCount);
+            }
+
+            // Keeps the page moving while the pointer rests above or below
+            // the rendered page, extending the selection until release.
+            function autoscroll() {
+                if (!pressed || clickCount !== 1) {
+                    dragScroll.stop();
+                    return;
+                }
+                var offset = dragY < 0 ? dragY : (dragY > height ? dragY - height : 0);
+                if (offset === 0) {
+                    dragScroll.stop();
+                    return;
+                }
+                // The further the pointer is dragged, the faster the page
+                // moves, clamped so it never leaps under the reader's hand.
+                var step = Math.max(1, Math.min(win.scaledSize(24),
+                                                 Math.abs(offset) * 0.25));
+                viewFlick.scrollBy(offset < 0 ? -step : step);
+                viewScrollLinger.restart();
+                var point = viewSelect.mapToItem(markdownView, dragX, dragY);
+                markdownView.extendSelection(point.x, point.y);
+            }
+
+            Timer {
+                id: dragScroll
+                objectName: "viewDragScrollTimer"
+                interval: 16
+                repeat: true
+                onTriggered: viewSelect.autoscroll()
             }
 
             onPressed: function(mouse) {
+                // The Flickable owns view shortcuts, so a click in the page
+                // must hand the keyboard back to it.
+                viewFlick.forceActiveFocus();
                 press(mouse);
             }
 
             onPositionChanged: function(mouse) {
-                if (!pressed || clickCount !== 1)
+                if (!pressed) {
+                    updateLinkHover(mouse);
                     return;
+                }
+                // A drag is a selection, not a hover; do not leave a tooltip
+                // behind while the pointer moves over the text.
+                clearLinkHover();
+                dragX = mouse.x;
+                dragY = mouse.y;
+                if (clickCount !== 1) {
+                    dragScroll.stop();
+                    return;
+                }
                 // Dragging past an edge keeps extending the selection while
                 // the page follows, as a text editor would.
-                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
-                if (mouse.y < 0) {
-                    viewFlick.contentY = Math.max(0, viewFlick.contentY + mouse.y);
-                } else if (mouse.y > height) {
-                    viewFlick.contentY = Math.min(maxY, viewFlick.contentY + mouse.y - height);
+                var point = documentPoint(mouse);
+                markdownView.extendSelection(point.x, point.y);
+                if (mouse.y < 0 || mouse.y > height) {
+                    if (!dragScroll.running)
+                        dragScroll.start();
+                } else {
+                    dragScroll.stop();
                 }
-                markdownView.extendSelection(mouse.x, mouse.y);
             }
 
             onReleased: function(mouse) {
-                if (clickCount === 1)
-                    markdownView.extendSelection(mouse.x, mouse.y);
+                dragScroll.stop();
+                var point = documentPoint(mouse);
+                if (clickCount === 1) {
+                    var href = markdownView.linkAt(point.x, point.y);
+                    var moved = Math.abs(mouse.x - pressX) >= win.scaledSize(4)
+                            || Math.abs(mouse.y - pressY) >= win.scaledSize(4);
+                    markdownView.extendSelection(point.x, point.y);
+                    // Only a clean click on a link opens it: a drag or a
+                    // double/triple click keeps selecting instead.
+                    if (href.length > 0 && !moved && !markdownView.hasSelection)
+                        markdownView.openLink(href);
+                }
             }
 
-            onWheel: function(wheel) {
-                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
-                var step = wheel.pixelDelta.y !== 0
-                    ? wheel.pixelDelta.y
-                    : wheel.angleDelta.y / 120 * win.editorFontPixelSize * 3;
-                viewFlick.contentY = Math.min(maxY, Math.max(0, viewFlick.contentY - step));
-                wheel.accepted = true;
+            onExited: clearLinkHover()
+            onCanceled: {
+                dragScroll.stop();
+                clearLinkHover();
+            }
+            onVisibleChanged: {
+                clearLinkHover();
+                if (!visible)
+                    dragScroll.stop();
+            }
+
+            LinkToolTip {
+                objectName: "viewLinkTooltip"
+                linkUrl: viewSelect.hoveredLinkUrl
+                labelObjectName: "viewLinkTooltipText"
+                panelColor: win.panelColor
+                foregroundColor: win.textColor
+                fontFamily: backend.editorFont
+                fontPixelSize: win.scaledSize(12)
+                maxWidth: win.width - 32
+                x: viewSelect.linkHoverX + 12
+                y: viewSelect.linkHoverY + 20
             }
         }
 
@@ -1412,7 +1712,7 @@ ApplicationWindow {
             mutedColor: win.mutedColor
             highlightColor: backend.themeAccent
             onFontChosen: function(family) { backend.editorFont = family; }
-            onClosed: win.editMode ? editor.forceActiveFocus() : viewFlick.forceActiveFocus()
+            onClosed: win.focusActiveView()
         }
 
         Label {

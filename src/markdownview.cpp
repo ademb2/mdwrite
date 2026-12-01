@@ -2,16 +2,26 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QFont>
 #include <QGuiApplication>
+#include <QImage>
+#include <QList>
 #include <QPainter>
 #include <QPalette>
+#include <QQuickWindow>
+#include <QSGSimpleTextureNode>
+#include <QSGTexture>
 #include <QTextBlock>
 #include <QTextBlockFormat>
+#include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocumentFragment>
 #include <QTextFrame>
+#include <QTextImageFormat>
 #include <QTextTable>
+#include <QThread>
+#include <QtMath>
 #include <QtQml>
 
 void registerMdwriteTypes() {
@@ -26,6 +36,17 @@ QColor blend(const QColor &from, const QColor &to, qreal amount) {
                             from.blueF() + (to.blueF() - from.blueF()) * amount);
 }
 
+// Rendered Markdown should never hand a local file or a script to the desktop.
+// Web pages and mail are the only destinations a reader can expect to open.
+bool isSafeLink(const QUrl &url) {
+    if (url.isEmpty() || !url.isValid())
+        return false;
+    const QString scheme = url.scheme();
+    return scheme.compare(QLatin1String("http"), Qt::CaseInsensitive) == 0
+        || scheme.compare(QLatin1String("https"), Qt::CaseInsensitive) == 0
+        || scheme.compare(QLatin1String("mailto"), Qt::CaseInsensitive) == 0;
+}
+
 void appendTables(QTextFrame *frame, QList<QTextTable *> &tables) {
     for (auto it = frame->begin(); it != frame->end(); ++it) {
         QTextFrame *child = it.currentFrame();
@@ -37,12 +58,42 @@ void appendTables(QTextFrame *frame, QList<QTextTable *> &tables) {
     }
 }
 
+// A fenced block keeps its BlockCodeFence property even after its
+// nonBreakableLines flag is cleared so long lines can wrap. Indented code
+// blocks only ever carry the non-breakable flag.
+bool isCodeBlock(const QTextBlock &block) {
+    const QTextBlockFormat format = block.blockFormat();
+    return format.hasProperty(QTextFormat::BlockCodeFence) || format.nonBreakableLines();
+}
+
+struct FormatRange {
+    int position;
+    int length;
+    QTextCharFormat format;
+};
+
+// Applies each range's format in one edit block, so a burst of inline code or
+// image changes relayouts the document once instead of once per range.
+void applyCharFormatRanges(QTextDocument &document, const QList<FormatRange> &ranges) {
+    if (ranges.isEmpty())
+        return;
+
+    QTextCursor edit(&document);
+    edit.beginEditBlock();
+    for (const FormatRange &range : ranges) {
+        QTextCursor cursor(&document);
+        cursor.setPosition(range.position);
+        cursor.setPosition(range.position + range.length, QTextCursor::KeepAnchor);
+        cursor.mergeCharFormat(range.format);
+    }
+    edit.endEditBlock();
+}
+
 } // namespace
 
 MarkdownView::MarkdownView(QQuickItem *parent)
-    : QQuickPaintedItem(parent) {
-    setAntialiasing(true);
-    setOpaquePainting(false);
+    : QQuickItem(parent) {
+    setFlag(ItemHasContents, true);
 }
 
 void MarkdownView::setText(const QString &text) {
@@ -50,7 +101,8 @@ void MarkdownView::setText(const QString &text) {
         return;
 
     m_text = text;
-    rebuild();
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit textChanged();
 }
 
@@ -59,7 +111,10 @@ void MarkdownView::setBaseUrl(const QUrl &url) {
         return;
 
     m_baseUrl = url;
-    rebuild();
+    // Images resolve against the base URL while the Markdown is imported, so
+    // a new one needs a fresh parse.
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit baseUrlChanged();
 }
 
@@ -68,7 +123,10 @@ void MarkdownView::setFontFamily(const QString &family) {
         return;
 
     m_fontFamily = family;
-    rebuild();
+    // The Markdown importer chooses heading and code sizes while parsing, so
+    // a font change takes another parse to keep them in proportion.
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit fontChanged();
 }
 
@@ -78,7 +136,8 @@ void MarkdownView::setFontPixelSize(int size) {
         return;
 
     m_fontPixelSize = size;
-    rebuild();
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit fontChanged();
 }
 
@@ -87,7 +146,8 @@ void MarkdownView::setTextColor(const QColor &color) {
         return;
 
     m_textColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -96,7 +156,8 @@ void MarkdownView::setBackgroundColor(const QColor &color) {
         return;
 
     m_backgroundColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -105,7 +166,8 @@ void MarkdownView::setAccentColor(const QColor &color) {
         return;
 
     m_accentColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -114,7 +176,8 @@ void MarkdownView::setBorderColor(const QColor &color) {
         return;
 
     m_borderColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -123,8 +186,29 @@ void MarkdownView::setHeaderColor(const QColor &color) {
         return;
 
     m_headerColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
+}
+
+void MarkdownView::setSelectionColor(const QColor &color) {
+    if (m_selectionColor == color)
+        return;
+
+    // The document layout paints the highlight, so only the next frame needs
+    // to know about a new selection color.
+    m_selectionColor = color;
+    requestRepaint();
+    emit selectionColorsChanged();
+}
+
+void MarkdownView::setSelectionTextColor(const QColor &color) {
+    if (m_selectionTextColor == color)
+        return;
+
+    m_selectionTextColor = color;
+    requestRepaint();
+    emit selectionColorsChanged();
 }
 
 void MarkdownView::setColumnWidth(qreal width) {
@@ -133,7 +217,8 @@ void MarkdownView::setColumnWidth(qreal width) {
         return;
 
     m_columnWidth = width;
-    rebuild();
+    m_layoutDirty = true;
+    scheduleRebuild();
     emit columnWidthChanged();
 }
 
@@ -143,7 +228,12 @@ void MarkdownView::setTopMargin(qreal margin) {
         return;
 
     m_topMargin = margin;
-    rebuild();
+    // The page height moves with the margin, but the document does not. If a
+    // rebuild is already pending, measuring the stale document would publish a
+    // height the rebuild immediately replaces; let it compute the height once.
+    if (!m_markdownDirty && !m_styleDirty && !m_layoutDirty)
+        updateContentHeight();
+    requestRepaint();
     emit topMarginChanged();
 }
 
@@ -153,17 +243,24 @@ void MarkdownView::setScrollY(qreal y) {
         return;
 
     m_scrollY = y;
-    update();
+    requestRepaint();
     emit scrollYChanged();
+}
+
+// Maps this item's coordinates into the document: the reading column is
+// centered, and the scroll offset moves the document under the viewport.
+QPointF MarkdownView::documentPoint(qreal x, qreal y) const {
+    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
+    return QPointF(x - left, y - m_topMargin + m_scrollY);
 }
 
 // Turns a point in this item into the nearest character position in the
 // document. Points outside the text (in a margin, or above/below it) clamp to
 // the closest edge, so dragging past the end keeps extending the selection.
 int MarkdownView::positionAt(qreal x, qreal y) const {
-    const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
+    ensureUpToDate();
     const qreal documentHeight = qMax<qreal>(1, m_document.size().height());
-    QPointF point(x - left, y - m_topMargin + m_scrollY);
+    QPointF point = documentPoint(x, y);
     point.setX(qBound<qreal>(0, point.x(), qMax<qreal>(0, m_columnWidth - 1)));
     point.setY(qBound<qreal>(0, point.y(), documentHeight - 1));
 
@@ -173,7 +270,30 @@ int MarkdownView::positionAt(qreal x, qreal y) const {
     return qBound(0, position, qMax(0, m_document.characterCount() - 1));
 }
 
+// Returns the destination under a point in this item, or an empty string when
+// the point is outside the reading column or over ordinary text.
+QString MarkdownView::linkAt(qreal x, qreal y) const {
+    ensureUpToDate();
+    const QPointF point = documentPoint(x, y);
+    if (point.x() < 0 || point.x() > m_columnWidth || point.y() < 0
+            || point.y() > m_document.size().height())
+        return QString();
+    return m_document.documentLayout()->anchorAt(point);
+}
+
+bool MarkdownView::openLink(const QString &href) const {
+    const QUrl url(href.trimmed());
+    if (!isSafeLink(url))
+        return false;
+    return QDesktopServices::openUrl(url);
+}
+
+bool MarkdownView::isSafeLinkForTest(const QString &href) const {
+    return isSafeLink(QUrl(href.trimmed()));
+}
+
 void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
+    ensureUpToDate();
     const int position = positionAt(x, y);
     m_selectionAnchor = position;
     m_selectionCursor = QTextCursor(&m_document);
@@ -190,11 +310,12 @@ void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
                                        QTextCursor::KeepAnchor);
         m_selectionAnchor = m_selectionCursor.anchor();
     }
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
 void MarkdownView::extendSelection(qreal x, qreal y) {
+    ensureUpToDate();
     if (m_selectionCursor.isNull())
         return;
 
@@ -202,28 +323,31 @@ void MarkdownView::extendSelection(qreal x, qreal y) {
     cursor.setPosition(m_selectionAnchor);
     cursor.setPosition(positionAt(x, y), QTextCursor::KeepAnchor);
     m_selectionCursor = cursor;
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
 void MarkdownView::selectAll() {
+    ensureUpToDate();
     m_selectionCursor = QTextCursor(&m_document);
     m_selectionCursor.select(QTextCursor::Document);
     m_selectionAnchor = 0;
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
 void MarkdownView::clearSelection() {
+    ensureUpToDate();
     if (m_selectionCursor.isNull())
         return;
 
     m_selectionCursor = QTextCursor();
-    update();
+    requestRepaint();
     emit selectionChanged();
 }
 
 void MarkdownView::copySelection() {
+    ensureUpToDate();
     if (!m_selectionCursor.hasSelection())
         return;
 
@@ -236,33 +360,170 @@ QFont MarkdownView::documentFont() const {
     return font;
 }
 
-void MarkdownView::rebuild() {
-    if (m_rebuilding)
+void MarkdownView::scheduleRebuild() {
+    if (m_rebuildQueued)
+        return;
+
+    m_rebuildQueued = true;
+    QMetaObject::invokeMethod(this, &MarkdownView::flushRebuild, Qt::QueuedConnection);
+    requestRepaint();
+}
+
+void MarkdownView::flushRebuild() {
+    m_rebuildQueued = false;
+    ensureUpToDate();
+}
+
+void MarkdownView::requestRepaint() {
+    m_frameDirty = true;
+    if (!m_polishing)
+        polish();
+}
+
+// Renders the visible part of the document into an image on the GUI thread.
+// updatePaintNode() can only upload that image, because the render thread must
+// never touch the QTextDocument or its layout.
+void MarkdownView::renderFrame() {
+    if (QThread::currentThread() != thread()) {
+        Q_ASSERT(false);
+        return;
+    }
+
+    if (m_text.isEmpty() || width() <= 0 || height() <= 0) {
+        m_frameImage = QImage();
+        return;
+    }
+
+    const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : qreal(1.0);
+    const QSize pixelSize(qMax(1, qCeil(width() * dpr)),
+                          qMax(1, qCeil(height() * dpr)));
+    if (m_frameImage.size() != pixelSize
+            || m_frameImage.format() != QImage::Format_ARGB32_Premultiplied) {
+        m_frameImage = QImage(pixelSize, QImage::Format_ARGB32_Premultiplied);
+    }
+    m_frameImage.setDevicePixelRatio(dpr);
+    m_frameImage.fill(Qt::transparent);
+
+    QPainter painter(&m_frameImage);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.translate(qMax<qreal>(0, (width() - m_columnWidth) / 2.0),
+                      m_topMargin - m_scrollY);
+
+    QAbstractTextDocumentLayout::PaintContext context;
+    context.palette.setColor(QPalette::Text, m_textColor);
+    QColor link = m_accentColor.isValid() ? m_accentColor : m_textColor;
+    // A dark accent on a dark page is unreadable; lift it while keeping the
+    // theme's hue.
+    if (m_backgroundColor.lightnessF() < 0.5 && link.lightnessF() < 0.45)
+        link = link.lighter(150);
+    context.palette.setColor(QPalette::Link, link);
+    context.palette.setColor(QPalette::LinkVisited, link);
+    if (m_selectionCursor.hasSelection()) {
+        // The document layout paints selection backgrounds for us. A theme
+        // may leave either colour unset, so fall back to the link tint and the
+        // page text instead of painting an invalid brush.
+        QAbstractTextDocumentLayout::Selection selection;
+        selection.cursor = m_selectionCursor;
+        QColor highlight = m_selectionColor.isValid() ? m_selectionColor : link;
+        if (!m_selectionColor.isValid())
+            highlight.setAlphaF(0.3);
+        QTextCharFormat format;
+        format.setBackground(highlight);
+        format.setForeground(m_selectionTextColor.isValid() ? m_selectionTextColor
+                                                            : m_textColor);
+        selection.format = format;
+        context.selections.append(selection);
+    }
+    // In document coordinates, the part of the page the viewport shows.
+    context.clip = QRectF(0, m_scrollY - m_topMargin, m_columnWidth, height());
+    m_document.documentLayout()->draw(&painter, context);
+}
+
+// Applies every pending stage in dependency order. Property setters only mark
+// the stages they affect and queue this, so a burst of changes between frames
+// parses and styles the document at most once. Anything that reads the view
+// calls this first, keeping the exposed state synchronous for callers and
+// tests even before the queued call runs.
+void MarkdownView::ensureUpToDate() const {
+    if (QThread::currentThread() != thread()) {
+        Q_ASSERT(false);
+        return;
+    }
+    if (m_rebuilding || (!m_markdownDirty && !m_styleDirty && !m_layoutDirty))
         return;
 
     m_rebuilding = true;
-    if (!m_selectionCursor.isNull()) {
-        // The document is about to be replaced; old positions no longer mean
-        // anything.
-        m_selectionCursor = QTextCursor();
-        emit selectionChanged();
-    }
-    m_document.setDocumentMargin(0);
-    m_document.setDefaultFont(documentFont());
-    m_document.setBaseUrl(m_baseUrl);
-    m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
-    m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
-    styleDocument();
-    m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
+    bool selectionCleared = false;
 
-    const qreal contentHeight = m_topMargin + m_document.size().height() + 96;
+    if (m_markdownDirty) {
+        m_markdownDirty = false;
+        if (!m_selectionCursor.isNull()) {
+            // The document is about to be replaced; old positions no longer
+            // mean anything. Announce it once the rebuild is complete so
+            // listeners never observe the half-built document.
+            m_selectionCursor = QTextCursor();
+            selectionCleared = true;
+        }
+        m_document.setDocumentMargin(0);
+        m_document.setDefaultFont(documentFont());
+        m_document.setBaseUrl(m_baseUrl);
+        m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
+        ++m_parseCount;
+        m_imageSizes.clear();
+        // A new parse starts from the importer's plain formats.
+        m_styleDirty = true;
+        m_layoutDirty = true;
+    }
+
+    if (m_styleDirty) {
+        m_styleDirty = false;
+        m_document.setDefaultFont(documentFont());
+        styleDocument();
+        m_layoutDirty = true;
+    }
+
+    if (m_layoutDirty) {
+        m_layoutDirty = false;
+        m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
+        clampImages();
+    }
+
     m_rebuilding = false;
+    updateContentHeight();
+    MarkdownView *self = const_cast<MarkdownView *>(this);
+    self->requestRepaint();
+    if (selectionCleared)
+        self->selectionChanged();
+}
 
-    if (!qFuzzyCompare(contentHeight, m_contentHeight)) {
-        m_contentHeight = contentHeight;
-        emit contentHeightChanged();
+void MarkdownView::updateContentHeight() const {
+    const qreal contentHeight = m_topMargin + m_document.size().height() + 96;
+    if (qFuzzyCompare(contentHeight, m_contentHeight))
+        return;
+
+    m_contentHeight = contentHeight;
+    MarkdownView *self = const_cast<MarkdownView *>(this);
+    if (!m_readingContentHeight) {
+        self->contentHeightChanged();
+        return;
     }
-    update();
+
+    // A getter may be resolving the binding that reads contentHeight, so
+    // announcing the change from inside it would look like a binding loop.
+    // Deliver the notification after the owning expression has finished.
+    if (m_contentHeightNotifyPending)
+        return;
+
+    m_contentHeightNotifyPending = true;
+    QMetaObject::invokeMethod(self, &MarkdownView::notifyContentHeightChanged,
+                              Qt::QueuedConnection);
+}
+
+void MarkdownView::notifyContentHeightChanged() {
+    m_contentHeightNotifyPending = false;
+    emit contentHeightChanged();
 }
 
 // Qt's Markdown importer makes real QTextTables and a flat sequence of
@@ -279,7 +540,7 @@ void MarkdownView::rebuild() {
 //
 // Margins add up in QTextDocument, so the numbers describe the half-gap each
 // element contributes and adjacent elements share the space between them.
-void MarkdownView::styleDocument() {
+void MarkdownView::styleDocument() const {
     // Each format change invalidates the document layout, and the view has
     // already been painted once by the time a file arrives, so on a large
     // document every block would relayout the whole page again. One edit
@@ -327,30 +588,43 @@ void MarkdownView::styleDocument() {
 
     bool firstContentBlock = true;
     for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
-        // Qt's importer gives links a fixed blue; take the theme's color.
-        for (auto it = block.begin(); !it.atEnd(); ++it) {
-            const QTextFragment fragment = it.fragment();
-            if (!fragment.isValid() || !fragment.charFormat().isAnchor())
-                continue;
-            QTextCursor cursor(block);
-            cursor.setPosition(fragment.position());
-            cursor.setPosition(fragment.position() + fragment.length(),
-                               QTextCursor::KeepAnchor);
-            QTextCharFormat format;
-            format.setForeground(link);
-            format.setFontUnderline(true);
-            cursor.mergeCharFormat(format);
-        }
-
         QTextBlockFormat format = block.blockFormat();
         const bool inTable = QTextCursor(block).currentTable() != nullptr;
         const bool empty = block.text().trimmed().isEmpty();
         const bool rule = format.hasProperty(QTextFormat::BlockTrailingHorizontalRulerWidth);
-        // Qt marks fenced code blocks as non-breakable lines; reading their
-        // first fragment is not safe before the document has a layout.
-        const bool code = format.nonBreakableLines();
+        // Check the code flags before the empty test: a blank line inside a
+        // fence is an empty block that still belongs to the code block.
+        const bool fenced = format.hasProperty(QTextFormat::BlockCodeFence);
+        const bool code = fenced || format.nonBreakableLines();
         QTextList *list = QTextCursor(block).currentList();
-        const bool quote = format.leftMargin() > 0;
+        const bool quote = format.intProperty(QTextFormat::BlockQuoteLevel) > 0;
+        const bool previousCode = block.previous().isValid() && isCodeBlock(block.previous());
+        const bool nextCode = block.next().isValid() && isCodeBlock(block.next());
+
+        // Qt's importer gives links a fixed blue; take the theme's color.
+        // Inline code outside a fence gets the same panel shade as tables so
+        // it stays distinct even when prose already uses a monospace font.
+        QList<FormatRange> inlineCode;
+        QTextCharFormat codeFormat;
+        codeFormat.setBackground(header);
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid())
+                continue;
+            if (fragment.charFormat().isAnchor()) {
+                QTextCursor cursor(block);
+                cursor.setPosition(fragment.position());
+                cursor.setPosition(fragment.position() + fragment.length(),
+                                   QTextCursor::KeepAnchor);
+                QTextCharFormat linkFormat;
+                linkFormat.setForeground(link);
+                linkFormat.setFontUnderline(true);
+                cursor.mergeCharFormat(linkFormat);
+            }
+            if (!code && fragment.charFormat().fontFixedPitch())
+                inlineCode.append({fragment.position(), fragment.length(), codeFormat});
+        }
+        applyCharFormatRanges(m_document, inlineCode);
 
         qreal top = 0;
         qreal bottom = 0.8 * em;
@@ -358,6 +632,16 @@ void MarkdownView::styleDocument() {
             // Cell padding is the table's spacing; block margins here would
             // stretch every row.
             top = bottom = 0;
+        } else if (code) {
+            // Code lines read as one panel: gap before the first and after
+            // the last, but nothing between (blank lines included).
+            top = previousCode ? 0 : 0.8 * em;
+            bottom = nextCode ? 0 : 0.9 * em;
+            format.setBackground(header);
+            // Fenced code keeps BlockCodeFence, so it is safe to let long
+            // lines wrap inside the reading column after this detection.
+            if (fenced)
+                format.setNonBreakableLines(false);
         } else if (empty && !rule) {
             // The importer leaves empty blocks around tables and code; they
             // must not add space on top of the element's own margins.
@@ -370,27 +654,26 @@ void MarkdownView::styleDocument() {
             case 4: top = 0.85 * em; bottom = 0.45 * em; break;
             default: top = 0.75 * em; bottom = 0.4 * em; break;
             }
-        } else if (code) {
-            top = 0.8 * em;
-            bottom = 0.9 * em;
         } else if (rule) {
             top = 0.9 * em;
             bottom = 0.9 * em;
-        } else if (quote) {
-            bottom = 0.6 * em;
         } else if (list) {
             // Items in one list read as a block: no gap between them, then a
-            // paragraph-sized gap after the last item.
+            // paragraph-sized gap after the last item. Nested lists use their
+            // own QTextList, so only a block that leaves lists entirely ends
+            // the group.
             top = 0;
             bottom = 0;
             const QTextBlock next = block.next();
-            if (!next.isValid() || QTextCursor(next).currentList() != list)
+            if (!next.isValid() || QTextCursor(next).currentList() == nullptr)
                 bottom = 0.8 * em;
+        } else if (quote) {
+            bottom = 0.6 * em;
         }
 
         // The view already supplies the page's top margin, so the first
         // element should not add a heading's worth of space above it.
-        if (firstContentBlock && !empty) {
+        if (firstContentBlock && (!empty || code || rule)) {
             top = 0;
             firstContentBlock = false;
         }
@@ -407,44 +690,134 @@ void MarkdownView::styleDocument() {
     styleEdit.endEditBlock();
 }
 
-void MarkdownView::paint(QPainter *painter) {
-    if (m_text.isEmpty())
+QSizeF MarkdownView::naturalImageSize(const QString &name) const {
+    QUrl url(name);
+    if (url.isRelative() && m_baseUrl.isValid())
+        url = m_baseUrl.resolved(url);
+    const QString key = url.isValid() ? url.toString() : name;
+    const auto cached = m_imageSizes.constFind(key);
+    if (cached != m_imageSizes.constEnd())
+        return cached.value();
+
+    QSizeF size;
+    const QVariant resource = m_document.resource(QTextDocument::ImageResource, url);
+    if (resource.canConvert<QImage>()) {
+        const QImage image = resource.value<QImage>();
+        if (!image.isNull())
+            size = QSizeF(image.width(), image.height());
+    }
+    m_imageSizes.insert(key, size);
+    return size;
+}
+
+// Images arrive at their natural size but must never spill out of the
+// reading column. The natural sizes are cached, so a width change only
+// re-clamps the formats and never parses the Markdown again.
+void MarkdownView::clampImages() const {
+    QList<FormatRange> pending;
+    for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid() || !fragment.charFormat().isImageFormat())
+                continue;
+            QTextImageFormat image = fragment.charFormat().toImageFormat();
+            const QSizeF natural = naturalImageSize(image.name());
+            if (!natural.isValid() || natural.width() <= 0 || natural.height() <= 0)
+                continue;
+
+            const qreal width = qMin(natural.width(), qMax<qreal>(1, m_columnWidth));
+            const qreal height = natural.height() * width / natural.width();
+            if (qFuzzyCompare(image.width(), width) && qFuzzyCompare(image.height(), height))
+                continue;
+            image.setWidth(width);
+            image.setHeight(height);
+            pending.append({fragment.position(), fragment.length(), image});
+        }
+    }
+    applyCharFormatRanges(m_document, pending);
+}
+
+void MarkdownView::updatePolish() {
+    if (!isVisible())
         return;
 
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setRenderHint(QPainter::TextAntialiasing, true);
-    painter->save();
-    painter->translate(qMax<qreal>(0, (width() - m_columnWidth) / 2.0),
-                       m_topMargin - m_scrollY);
-
-    QAbstractTextDocumentLayout::PaintContext context;
-    context.palette.setColor(QPalette::Text, m_textColor);
-    QColor link = m_accentColor.isValid() ? m_accentColor : m_textColor;
-    // A dark accent on a dark page is unreadable; lift it while keeping the
-    // theme's hue.
-    if (m_backgroundColor.lightnessF() < 0.5 && link.lightnessF() < 0.45)
-        link = link.lighter(150);
-    context.palette.setColor(QPalette::Link, link);
-    context.palette.setColor(QPalette::LinkVisited, link);
-    if (m_selectionCursor.hasSelection()) {
-        // The document layout paints selection backgrounds for us.
-        QAbstractTextDocumentLayout::Selection selection;
-        selection.cursor = m_selectionCursor;
-        QColor highlight = link;
-        highlight.setAlphaF(0.3);
-        QTextCharFormat format;
-        format.setBackground(highlight);
-        selection.format = format;
-        context.selections.append(selection);
+    m_polishing = true;
+    ensureUpToDate();
+    if (m_frameDirty) {
+        renderFrame();
+        m_frameDirty = false;
+        m_textureDirty = true;
+        update();
     }
-    // In document coordinates, the part of the page the viewport shows.
-    context.clip = QRectF(0, m_scrollY - m_topMargin, m_columnWidth, height());
-    m_document.documentLayout()->draw(painter, context);
-    painter->restore();
+    m_polishing = false;
+}
+
+QSGNode *MarkdownView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
+    if (m_frameImage.isNull() || width() <= 0 || height() <= 0 || !window()) {
+        delete oldNode;
+        m_textureDirty = false;
+        return nullptr;
+    }
+
+    auto *node = static_cast<QSGSimpleTextureNode *>(oldNode);
+    const bool created = !node;
+    if (created) {
+        node = new QSGSimpleTextureNode;
+        node->setOwnsTexture(true);
+        node->setFiltering(QSGTexture::Linear);
+    }
+
+    if (created || m_textureDirty) {
+        QSGTexture *texture = window()->createTextureFromImage(
+            m_frameImage, QQuickWindow::TextureHasAlphaChannel);
+        if (!texture) {
+            if (created)
+                delete node;
+            else
+                delete oldNode;
+            return nullptr;
+        }
+        node->setTexture(texture);
+        m_textureDirty = false;
+    }
+
+    const qreal dpr = m_frameImage.devicePixelRatio() > 0
+        ? m_frameImage.devicePixelRatio()
+        : qreal(1.0);
+    const QRectF targetRect = boundingRect();
+    const QRectF sourceRect(0, 0,
+                            qMin<qreal>(m_frameImage.width(), targetRect.width() * dpr),
+                            qMin<qreal>(m_frameImage.height(), targetRect.height() * dpr));
+    node->setRect(targetRect);
+    node->setSourceRect(sourceRect);
+    return node;
 }
 
 void MarkdownView::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
-    QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size())
-        update();
+        requestRepaint();
+}
+
+void MarkdownView::itemChange(ItemChange change, const ItemChangeData &value) {
+    QQuickItem::itemChange(change, value);
+    if (change == ItemVisibleHasChanged) {
+        if (value.boolValue) {
+            requestRepaint();
+        } else {
+            m_frameImage = QImage();
+            m_frameDirty = true;
+            m_textureDirty = true;
+        }
+    } else if (change == ItemDevicePixelRatioHasChanged) {
+        requestRepaint();
+    } else if (change == ItemSceneChange) {
+        if (value.window != nullptr) {
+            requestRepaint();
+        } else {
+            m_frameImage = QImage();
+            m_frameDirty = true;
+            m_textureDirty = true;
+        }
+    }
 }
