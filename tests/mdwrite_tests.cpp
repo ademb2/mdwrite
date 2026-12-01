@@ -761,6 +761,144 @@ private slots:
         QCOMPARE(QGuiApplication::clipboard()->text(), copied);
     }
 
+    void viewCoalescesRebuildStagesWithoutReparsing() {
+        MarkdownView view;
+        view.setColumnWidth(520);
+        view.setTopMargin(42);
+        view.setText(QStringLiteral("# Title\n\nSome **bold** text and `code`.\n\n- one\n- two\n"));
+        view.setTextColor(QColor(QStringLiteral("#101010")));
+        view.setAccentColor(QColor(QStringLiteral("#112233")));
+
+        // Reading the view flushes the queued rebuild once, not once per
+        // setter, so callers never see a half-built document.
+        const int parsed = view.property("parseCount").toInt();
+        QCOMPARE(parsed, 1);
+        QVERIFY(view.property("contentHeight").toDouble() > 0);
+
+        view.setText(QStringLiteral("# Title\n\nShort.\n"));
+        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        const qreal shortHeight = view.property("contentHeight").toDouble();
+
+        // Margins and widths relayout the existing parse; they do not parse
+        // the Markdown again.
+        view.setTopMargin(80);
+        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QVERIFY(view.property("contentHeight").toDouble() > shortHeight);
+        view.setColumnWidth(240);
+        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+
+        // Theme colors restyle in place as well.
+        view.setTextColor(QColor(QStringLiteral("#222222")));
+        view.setAccentColor(QColor(QStringLiteral("#334455")));
+        view.setHeaderColor(QColor(QStringLiteral("#f4f4f4")));
+        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+
+        // A parse would drop the selection; these updates must keep it.
+        view.selectAll();
+        QVERIFY(view.property("hasSelection").toBool());
+        view.setProperty("selectionColor", QColor(QStringLiteral("#445566")));
+        view.setProperty("selectionTextColor", QColor(QStringLiteral("#fafafa")));
+        view.setTopMargin(96);
+        view.setColumnWidth(300);
+        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QVERIFY(view.property("hasSelection").toBool());
+    }
+
+    void renderedViewFollowsLiveTheme() {
+        ScopedTheme theme(
+            "mode = \"light\"\n"
+            "accent = \"#112233\"\n"
+            "selection = \"#445566\"\n"
+            "selection_foreground = \"#fafafa\"\n"
+            "lighter_background = \"#e4e5e6\"\n"
+            "background = \"#fefefe\"\n"
+            "foreground = \"#101010\"\n");
+        QVERIFY(theme.ok);
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QFINDTESTDATA("../src/Main.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QVERIFY(view);
+        QCOMPARE(view->property("accentColor").value<QColor>(), QColor("#112233"));
+        QCOMPARE(view->property("headerColor").value<QColor>(), QColor("#e4e5e6"));
+        QCOMPARE(view->property("selectionColor").value<QColor>(), QColor("#445566"));
+        QCOMPARE(view->property("selectionTextColor").value<QColor>(), QColor("#fafafa"));
+
+        // Switching themes while the window is open reaches the rendered view.
+        QFile colorsFile(theme.home.path()
+                         + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml"));
+        QVERIFY(colorsFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        const QByteArray second(
+            "mode = \"light\"\n"
+            "accent = \"#778899\"\n"
+            "selection = \"#aabbcc\"\n"
+            "selection_foreground = \"#010203\"\n"
+            "lighter_background = \"#ddeeff\"\n"
+            "background = \"#fefefe\"\n"
+            "foreground = \"#101010\"\n");
+        QCOMPARE(colorsFile.write(second), qint64(second.size()));
+        colorsFile.close();
+
+        backend.loadOmarchyTheme();
+        QCoreApplication::processEvents();
+        QCOMPARE(view->property("accentColor").value<QColor>(), QColor("#778899"));
+        QCOMPARE(view->property("headerColor").value<QColor>(), QColor("#ddeeff"));
+        QCOMPARE(view->property("selectionColor").value<QColor>(), QColor("#aabbcc"));
+        QCOMPARE(view->property("selectionTextColor").value<QColor>(), QColor("#010203"));
+    }
+
+    void attachesDocumentWithoutAnnouncingFormatting() {
+        Backend backend;
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import QtQuick\nTextEdit { text: \"hello\" }"),
+                          QUrl());
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> editor(component.create());
+        QVERIFY(editor);
+        auto *quickDocument = qobject_cast<QQuickTextDocument *>(
+            editor->property("textDocument").value<QObject *>());
+        QVERIFY(quickDocument);
+
+        // Typography is an implementation detail of attaching; the rendered
+        // view should hear about the finished document, not each format pass.
+        QSignalSpy snapshotSpy(&backend, &Backend::documentSnapshotChanged);
+        backend.attachDocument(quickDocument);
+        QCOMPARE(snapshotSpy.count(), 0);
+    }
+
+    void openUpdatesFileUrlBeforeLoading() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("# Title\n"), qint64(8));
+        file.close();
+
+        Backend backend;
+        QVERIFY(attachTextEdit(&backend));
+
+        QUrl snapshotUrl;
+        QUrl openedUrl;
+        QObject::connect(&backend, &Backend::documentSnapshotChanged,
+                         [&backend, &snapshotUrl] { snapshotUrl = backend.fileUrl(); });
+        QObject::connect(&backend, &Backend::fileOpened,
+                         [&backend, &openedUrl] { openedUrl = backend.fileUrl(); });
+
+        backend.open(QUrl::fromLocalFile(path));
+        const QUrl expected = QUrl::fromLocalFile(path);
+        QCOMPARE(backend.fileUrl(), expected);
+        QCOMPARE(snapshotUrl, expected);
+        QCOMPARE(openedUrl, expected);
+    }
+
     void searchFollowsEditsWithoutTakingTheCaret() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());

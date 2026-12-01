@@ -24,9 +24,17 @@ class MarkdownView : public QQuickPaintedItem {
     Q_PROPERTY(QColor accentColor READ accentColor WRITE setAccentColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor borderColor READ borderColor WRITE setBorderColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor headerColor READ headerColor WRITE setHeaderColor NOTIFY colorsChanged)
+    Q_PROPERTY(QColor selectionColor READ selectionColor WRITE setSelectionColor
+                   NOTIFY selectionColorsChanged)
+    Q_PROPERTY(QColor selectionTextColor READ selectionTextColor WRITE setSelectionTextColor
+                   NOTIFY selectionColorsChanged)
     Q_PROPERTY(qreal columnWidth READ columnWidth WRITE setColumnWidth NOTIFY columnWidthChanged)
     Q_PROPERTY(qreal topMargin READ topMargin WRITE setTopMargin NOTIFY topMarginChanged)
     Q_PROPERTY(qreal contentHeight READ contentHeight NOTIFY contentHeightChanged)
+    // How many times the Markdown has been parsed. Layout, styling and theme
+    // changes reuse the parse, so this only moves when the text or its base
+    // URL really changes.
+    Q_PROPERTY(int parseCount READ parseCount NOTIFY parseCountChanged)
     Q_PROPERTY(qreal scrollY READ scrollY WRITE setScrollY NOTIFY scrollYChanged)
     Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
 
@@ -54,16 +62,33 @@ public:
     void setBorderColor(const QColor &color);
     QColor headerColor() const { return m_headerColor; }
     void setHeaderColor(const QColor &color);
+    QColor selectionColor() const { return m_selectionColor; }
+    void setSelectionColor(const QColor &color);
+    QColor selectionTextColor() const { return m_selectionTextColor; }
+    void setSelectionTextColor(const QColor &color);
 
     qreal columnWidth() const { return m_columnWidth; }
     void setColumnWidth(qreal width);
     qreal topMargin() const { return m_topMargin; }
     void setTopMargin(qreal margin);
-    qreal contentHeight() const { return m_contentHeight; }
+    qreal contentHeight() {
+        const bool wasReading = m_readingContentHeight;
+        m_readingContentHeight = true;
+        ensureUpToDate();
+        m_readingContentHeight = wasReading;
+        return m_contentHeight;
+    }
+    int parseCount() {
+        ensureUpToDate();
+        return m_parseCount;
+    }
     qreal scrollY() const { return m_scrollY; }
     void setScrollY(qreal y);
 
-    bool hasSelection() const { return m_selectionCursor.hasSelection(); }
+    bool hasSelection() {
+        ensureUpToDate();
+        return m_selectionCursor.hasSelection();
+    }
 
     // Selection is driven from QML's mouse area and shortcuts. Coordinates
     // are in this item's space; the view maps them into the document, which
@@ -81,9 +106,11 @@ signals:
     void baseUrlChanged();
     void fontChanged();
     void colorsChanged();
+    void selectionColorsChanged();
     void columnWidthChanged();
     void topMarginChanged();
     void contentHeightChanged();
+    void parseCountChanged();
     void scrollYChanged();
     void selectionChanged();
 
@@ -92,8 +119,12 @@ protected:
 
 private:
     QFont documentFont() const;
-    int positionAt(qreal x, qreal y) const;
-    void rebuild();
+    int positionAt(qreal x, qreal y);
+    void scheduleRebuild();
+    void flushRebuild();
+    void ensureUpToDate();
+    void updateContentHeight();
+    void notifyContentHeightChanged();
     void styleDocument();
 
     QString m_text;
@@ -105,12 +136,25 @@ private:
     QColor m_accentColor;
     QColor m_borderColor;
     QColor m_headerColor;
+    QColor m_selectionColor;
+    QColor m_selectionTextColor;
     qreal m_columnWidth = 640;
     qreal m_topMargin = 42;
     qreal m_contentHeight = 0;
     qreal m_scrollY = 0;
+    int m_parseCount = 0;
     QTextDocument m_document;
     QTextCursor m_selectionCursor;
     int m_selectionAnchor = 0;
+    // Each stage of a rebuild is independent: parsing replaces the document,
+    // styling repaints its formats, and layout only changes the width and
+    // margins. Coalescing them means a burst of property changes does the
+    // least work the final state needs.
+    bool m_markdownDirty = false;
+    bool m_styleDirty = false;
+    bool m_layoutDirty = false;
+    bool m_rebuildQueued = false;
+    bool m_contentHeightNotifyPending = false;
+    bool m_readingContentHeight = false;
     bool m_rebuilding = false;
 };

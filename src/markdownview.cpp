@@ -50,7 +50,8 @@ void MarkdownView::setText(const QString &text) {
         return;
 
     m_text = text;
-    rebuild();
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit textChanged();
 }
 
@@ -59,7 +60,10 @@ void MarkdownView::setBaseUrl(const QUrl &url) {
         return;
 
     m_baseUrl = url;
-    rebuild();
+    // Images resolve against the base URL while the Markdown is imported, so
+    // a new one needs a fresh parse.
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit baseUrlChanged();
 }
 
@@ -68,7 +72,10 @@ void MarkdownView::setFontFamily(const QString &family) {
         return;
 
     m_fontFamily = family;
-    rebuild();
+    // The Markdown importer chooses heading and code sizes while parsing, so
+    // a font change takes another parse to keep them in proportion.
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit fontChanged();
 }
 
@@ -78,7 +85,8 @@ void MarkdownView::setFontPixelSize(int size) {
         return;
 
     m_fontPixelSize = size;
-    rebuild();
+    m_markdownDirty = true;
+    scheduleRebuild();
     emit fontChanged();
 }
 
@@ -87,7 +95,8 @@ void MarkdownView::setTextColor(const QColor &color) {
         return;
 
     m_textColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -96,7 +105,8 @@ void MarkdownView::setBackgroundColor(const QColor &color) {
         return;
 
     m_backgroundColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -105,7 +115,8 @@ void MarkdownView::setAccentColor(const QColor &color) {
         return;
 
     m_accentColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -114,7 +125,8 @@ void MarkdownView::setBorderColor(const QColor &color) {
         return;
 
     m_borderColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
 }
 
@@ -123,8 +135,29 @@ void MarkdownView::setHeaderColor(const QColor &color) {
         return;
 
     m_headerColor = color;
-    rebuild();
+    m_styleDirty = true;
+    scheduleRebuild();
     emit colorsChanged();
+}
+
+void MarkdownView::setSelectionColor(const QColor &color) {
+    if (m_selectionColor == color)
+        return;
+
+    // The document layout paints the highlight, so only the next frame needs
+    // to know about a new selection color.
+    m_selectionColor = color;
+    update();
+    emit selectionColorsChanged();
+}
+
+void MarkdownView::setSelectionTextColor(const QColor &color) {
+    if (m_selectionTextColor == color)
+        return;
+
+    m_selectionTextColor = color;
+    update();
+    emit selectionColorsChanged();
 }
 
 void MarkdownView::setColumnWidth(qreal width) {
@@ -133,7 +166,8 @@ void MarkdownView::setColumnWidth(qreal width) {
         return;
 
     m_columnWidth = width;
-    rebuild();
+    m_layoutDirty = true;
+    scheduleRebuild();
     emit columnWidthChanged();
 }
 
@@ -143,7 +177,9 @@ void MarkdownView::setTopMargin(qreal margin) {
         return;
 
     m_topMargin = margin;
-    rebuild();
+    // The page height moves with the margin, but the document does not.
+    updateContentHeight();
+    update();
     emit topMarginChanged();
 }
 
@@ -160,7 +196,8 @@ void MarkdownView::setScrollY(qreal y) {
 // Turns a point in this item into the nearest character position in the
 // document. Points outside the text (in a margin, or above/below it) clamp to
 // the closest edge, so dragging past the end keeps extending the selection.
-int MarkdownView::positionAt(qreal x, qreal y) const {
+int MarkdownView::positionAt(qreal x, qreal y) {
+    ensureUpToDate();
     const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
     const qreal documentHeight = qMax<qreal>(1, m_document.size().height());
     QPointF point(x - left, y - m_topMargin + m_scrollY);
@@ -174,6 +211,7 @@ int MarkdownView::positionAt(qreal x, qreal y) const {
 }
 
 void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
+    ensureUpToDate();
     const int position = positionAt(x, y);
     m_selectionAnchor = position;
     m_selectionCursor = QTextCursor(&m_document);
@@ -195,6 +233,7 @@ void MarkdownView::beginSelection(qreal x, qreal y, int clickCount) {
 }
 
 void MarkdownView::extendSelection(qreal x, qreal y) {
+    ensureUpToDate();
     if (m_selectionCursor.isNull())
         return;
 
@@ -207,6 +246,7 @@ void MarkdownView::extendSelection(qreal x, qreal y) {
 }
 
 void MarkdownView::selectAll() {
+    ensureUpToDate();
     m_selectionCursor = QTextCursor(&m_document);
     m_selectionCursor.select(QTextCursor::Document);
     m_selectionAnchor = 0;
@@ -215,6 +255,7 @@ void MarkdownView::selectAll() {
 }
 
 void MarkdownView::clearSelection() {
+    ensureUpToDate();
     if (m_selectionCursor.isNull())
         return;
 
@@ -224,6 +265,7 @@ void MarkdownView::clearSelection() {
 }
 
 void MarkdownView::copySelection() {
+    ensureUpToDate();
     if (!m_selectionCursor.hasSelection())
         return;
 
@@ -236,33 +278,94 @@ QFont MarkdownView::documentFont() const {
     return font;
 }
 
-void MarkdownView::rebuild() {
-    if (m_rebuilding)
+void MarkdownView::scheduleRebuild() {
+    if (m_rebuildQueued)
+        return;
+
+    m_rebuildQueued = true;
+    QMetaObject::invokeMethod(this, &MarkdownView::flushRebuild, Qt::QueuedConnection);
+}
+
+void MarkdownView::flushRebuild() {
+    m_rebuildQueued = false;
+    ensureUpToDate();
+}
+
+// Applies every pending stage in dependency order. Property setters only mark
+// the stages they affect and queue this, so a burst of changes between frames
+// parses and styles the document at most once. Anything that reads the view
+// calls this first, keeping the exposed state synchronous for callers and
+// tests even before the queued call runs.
+void MarkdownView::ensureUpToDate() {
+    if (m_rebuilding || (!m_markdownDirty && !m_styleDirty && !m_layoutDirty))
         return;
 
     m_rebuilding = true;
-    if (!m_selectionCursor.isNull()) {
-        // The document is about to be replaced; old positions no longer mean
-        // anything.
-        m_selectionCursor = QTextCursor();
-        emit selectionChanged();
-    }
-    m_document.setDocumentMargin(0);
-    m_document.setDefaultFont(documentFont());
-    m_document.setBaseUrl(m_baseUrl);
-    m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
-    m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
-    styleDocument();
-    m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
+    bool parsed = false;
 
-    const qreal contentHeight = m_topMargin + m_document.size().height() + 96;
+    if (m_markdownDirty) {
+        m_markdownDirty = false;
+        if (!m_selectionCursor.isNull()) {
+            // The document is about to be replaced; old positions no longer
+            // mean anything.
+            m_selectionCursor = QTextCursor();
+            emit selectionChanged();
+        }
+        m_document.setDocumentMargin(0);
+        m_document.setDefaultFont(documentFont());
+        m_document.setBaseUrl(m_baseUrl);
+        m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
+        ++m_parseCount;
+        parsed = true;
+        // A new parse starts from the importer's plain formats.
+        m_styleDirty = true;
+        m_layoutDirty = true;
+    }
+
+    if (m_styleDirty) {
+        m_styleDirty = false;
+        m_document.setDefaultFont(documentFont());
+        styleDocument();
+        m_layoutDirty = true;
+    }
+
+    if (m_layoutDirty) {
+        m_layoutDirty = false;
+        m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
+    }
+
     m_rebuilding = false;
-
-    if (!qFuzzyCompare(contentHeight, m_contentHeight)) {
-        m_contentHeight = contentHeight;
-        emit contentHeightChanged();
-    }
+    updateContentHeight();
     update();
+    if (parsed)
+        emit parseCountChanged();
+}
+
+void MarkdownView::updateContentHeight() {
+    const qreal contentHeight = m_topMargin + m_document.size().height() + 96;
+    if (qFuzzyCompare(contentHeight, m_contentHeight))
+        return;
+
+    m_contentHeight = contentHeight;
+    if (!m_readingContentHeight) {
+        emit contentHeightChanged();
+        return;
+    }
+
+    // A getter may be resolving the binding that reads contentHeight, so
+    // announcing the change from inside it would look like a binding loop.
+    // Deliver the notification after the owning expression has finished.
+    if (m_contentHeightNotifyPending)
+        return;
+
+    m_contentHeightNotifyPending = true;
+    QMetaObject::invokeMethod(this, &MarkdownView::notifyContentHeightChanged,
+                              Qt::QueuedConnection);
+}
+
+void MarkdownView::notifyContentHeightChanged() {
+    m_contentHeightNotifyPending = false;
+    emit contentHeightChanged();
 }
 
 // Qt's Markdown importer makes real QTextTables and a flat sequence of
@@ -408,6 +511,7 @@ void MarkdownView::styleDocument() {
 }
 
 void MarkdownView::paint(QPainter *painter) {
+    ensureUpToDate();
     if (m_text.isEmpty())
         return;
 
@@ -427,13 +531,18 @@ void MarkdownView::paint(QPainter *painter) {
     context.palette.setColor(QPalette::Link, link);
     context.palette.setColor(QPalette::LinkVisited, link);
     if (m_selectionCursor.hasSelection()) {
-        // The document layout paints selection backgrounds for us.
+        // The document layout paints selection backgrounds for us. A theme
+        // may leave either colour unset, so fall back to the link tint and the
+        // page text instead of painting an invalid brush.
         QAbstractTextDocumentLayout::Selection selection;
         selection.cursor = m_selectionCursor;
-        QColor highlight = link;
-        highlight.setAlphaF(0.3);
+        QColor highlight = m_selectionColor.isValid() ? m_selectionColor : link;
+        if (!m_selectionColor.isValid())
+            highlight.setAlphaF(0.3);
         QTextCharFormat format;
         format.setBackground(highlight);
+        format.setForeground(m_selectionTextColor.isValid() ? m_selectionTextColor
+                                                            : m_textColor);
         selection.format = format;
         context.selections.append(selection);
     }
