@@ -357,9 +357,12 @@ void Backend::attachDocument(QObject *textDocument) {
 
     connect(m_document, &QTextDocument::contentsChange, this,
             [this](int position, int, int charsAdded) {
-                emit documentSnapshotChanged();
+                // Loading inserts the text under m_loading and then announces
+                // the finished document itself. Typography passes only change
+                // formats, which the rendered view does not need to re-read.
                 if (m_formattingTypography || m_loading)
                     return;
+                emit documentSnapshotChanged();
                 m_lastChangePos = position;
                 m_lastChangeAdded = charsAdded;
             });

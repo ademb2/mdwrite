@@ -1221,7 +1221,10 @@ ApplicationWindow {
             fontPixelSize: win.editorFontPixelSize
             textColor: win.textColor
             backgroundColor: win.pageColor
-            accentColor: win.darkMode ? "#5584aa" : "#2077b2"
+            accentColor: backend.themeAccent
+            headerColor: win.panelColor
+            selectionColor: win.selectionFill
+            selectionTextColor: win.selectionTextColor
             borderColor: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.18)
             columnWidth: win.editorWidth
             topMargin: Math.max(0, Math.max(42, Math.round(win.height * 0.05)) - win.footerHeight)
