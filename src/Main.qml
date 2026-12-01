@@ -108,6 +108,32 @@ ApplicationWindow {
         return Math.max(1, Math.round(pixels * win.textScale));
     }
 
+    // Ctrl+wheel changes the text size, as it does in a browser. A wheel
+    // notch is a whole step, but a touchpad trickles in pixels, so bank the
+    // fractions and step once a whole one is scrolled. Edit and view share
+    // the bank, so switching modes never loses a partial notch.
+    property real zoomNotches: 0
+
+    function zoomByWheel(wheel) {
+        // Finger scrolling synthesizes an angleDelta too, so pixelDelta is
+        // the one to test first, as in the scrolling handlers.
+        var notches = wheel.pixelDelta.y !== 0
+            ? wheel.pixelDelta.y / 50
+            : wheel.angleDelta.y / 120;
+        if (zoomNotches * notches < 0)
+            zoomNotches = 0;
+
+        zoomNotches += notches;
+        while (zoomNotches >= 1) {
+            backend.increaseTextSize();
+            zoomNotches -= 1;
+        }
+        while (zoomNotches <= -1) {
+            backend.decreaseTextSize();
+            zoomNotches += 1;
+        }
+    }
+
     function toggleFullScreen() {
         win.visibility = win.visibility === Window.FullScreen
             ? Window.Windowed
@@ -532,6 +558,8 @@ ApplicationWindow {
         activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
+
+        onClosed: win.editMode ? editor.forceActiveFocus() : viewFlick.forceActiveFocus()
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -688,29 +716,11 @@ ApplicationWindow {
             onMovementStarted: wheelScroll.stop()
             onContentYChanged: editor.hoveredLinkUrl = ""
 
-            // Ctrl+wheel changes the text size, as it does in a browser. A
-            // wheel notch is a whole step, but a touchpad trickles in pixels,
-            // so bank the fractions and step once a whole one is scrolled.
-            property real zoomNotches: 0
-
+            // Ctrl+wheel changes the text size, as it does in a browser. The
+            // banking and stepping live on the window so the rendered view
+            // zooms identically without its own copy of the logic.
             function zoomByWheel(wheel) {
-                // Finger scrolling synthesizes an angleDelta too, so pixelDelta
-                // is the one to test first, as in onWheel.
-                var notches = wheel.pixelDelta.y !== 0
-                    ? wheel.pixelDelta.y / 50
-                    : wheel.angleDelta.y / 120;
-                if (zoomNotches * notches < 0)
-                    zoomNotches = 0;
-
-                zoomNotches += notches;
-                while (zoomNotches >= 1) {
-                    backend.increaseTextSize();
-                    zoomNotches -= 1;
-                }
-                while (zoomNotches <= -1) {
-                    backend.decreaseTextSize();
-                    zoomNotches += 1;
-                }
+                win.zoomByWheel(wheel);
             }
 
             function scrollByWheel(wheel) {
@@ -1253,11 +1263,25 @@ ApplicationWindow {
                     viewSelect.clearLinkHover();
             }
             ScrollBar.vertical: ScrollBar {
+                objectName: "viewScrollBar"
                 policy: ScrollBar.AsNeeded
+                // Wheel scrolling moves contentY directly rather than
+                // flicking the Flickable, so the bar has to be told about
+                // that activity too; linger briefly after the last event.
+                active: hovered || pressed || viewScrollLinger.running
+            }
+
+            // Also lingers after paging through the document from the
+            // keyboard, so the bar shows where the jump landed.
+            Timer {
+                id: viewScrollLinger
+                objectName: "viewScrollLinger"
+                interval: 600
             }
 
             Keys.onPressed: function(event) {
-                var commandOnly = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === Qt.ControlModifier;
+                var commandOnly = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === Qt.ControlModifier
+                        && !(event.modifiers & Qt.ShiftModifier);
                 if (commandOnly && event.key === Qt.Key_A) {
                     markdownView.selectAll();
                     event.accepted = true;
@@ -1291,6 +1315,7 @@ ApplicationWindow {
                 } else {
                     return;
                 }
+                viewScrollLinger.restart();
                 event.accepted = true;
             }
         }
@@ -1326,6 +1351,8 @@ ApplicationWindow {
             property string hoveredLinkUrl: ""
             property real linkHoverX: 0
             property real linkHoverY: 0
+            property real dragX: 0
+            property real dragY: 0
 
             // Pointer coordinates are mapped through both items so mirrored
             // layouts cannot shift the link under the cursor.
@@ -1361,7 +1388,43 @@ ApplicationWindow {
                 markdownView.beginSelection(point.x, point.y, clickCount);
             }
 
+            // Keeps the page moving while the pointer rests above or below
+            // the rendered page, extending the selection until release.
+            function autoscroll() {
+                if (!pressed || clickCount !== 1) {
+                    dragScroll.stop();
+                    return;
+                }
+                var offset = dragY < 0 ? dragY : (dragY > height ? dragY - height : 0);
+                if (offset === 0) {
+                    dragScroll.stop();
+                    return;
+                }
+                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+                // The further the pointer is dragged, the faster the page
+                // moves, clamped so it never leaps under the reader's hand.
+                var step = Math.max(1, Math.min(win.scaledSize(24),
+                                                 Math.abs(offset) * 0.25));
+                viewFlick.contentY = offset < 0
+                    ? Math.max(0, viewFlick.contentY - step)
+                    : Math.min(maxY, viewFlick.contentY + step);
+                viewScrollLinger.restart();
+                var point = viewSelect.mapToItem(markdownView, dragX, dragY);
+                markdownView.extendSelection(point.x, point.y);
+            }
+
+            Timer {
+                id: dragScroll
+                objectName: "viewDragScrollTimer"
+                interval: 16
+                repeat: true
+                onTriggered: viewSelect.autoscroll()
+            }
+
             onPressed: function(mouse) {
+                // The Flickable owns view shortcuts, so a click in the page
+                // must hand the keyboard back to it.
+                viewFlick.forceActiveFocus();
                 press(mouse);
             }
 
@@ -1373,21 +1436,26 @@ ApplicationWindow {
                 // A drag is a selection, not a hover; do not leave a tooltip
                 // behind while the pointer moves over the text.
                 clearLinkHover();
-                if (clickCount !== 1)
+                dragX = mouse.x;
+                dragY = mouse.y;
+                if (clickCount !== 1) {
+                    dragScroll.stop();
                     return;
+                }
                 // Dragging past an edge keeps extending the selection while
                 // the page follows, as a text editor would.
-                var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
-                if (mouse.y < 0) {
-                    viewFlick.contentY = Math.max(0, viewFlick.contentY + mouse.y);
-                } else if (mouse.y > height) {
-                    viewFlick.contentY = Math.min(maxY, viewFlick.contentY + mouse.y - height);
-                }
                 var point = documentPoint(mouse);
                 markdownView.extendSelection(point.x, point.y);
+                if (mouse.y < 0 || mouse.y > height) {
+                    if (!dragScroll.running)
+                        dragScroll.start();
+                } else {
+                    dragScroll.stop();
+                }
             }
 
             onReleased: function(mouse) {
+                dragScroll.stop();
                 var point = documentPoint(mouse);
                 if (clickCount === 1) {
                     var href = markdownView.linkAt(point.x, point.y);
@@ -1402,7 +1470,15 @@ ApplicationWindow {
             }
 
             onExited: clearLinkHover()
-            onVisibleChanged: clearLinkHover()
+            onCanceled: {
+                dragScroll.stop();
+                clearLinkHover();
+            }
+            onVisibleChanged: {
+                clearLinkHover();
+                if (!visible)
+                    dragScroll.stop();
+            }
 
             ToolTip {
                 objectName: "viewLinkTooltip"
@@ -1428,6 +1504,13 @@ ApplicationWindow {
 
             onWheel: function(wheel) {
                 clearLinkHover();
+                if (wheel.modifiers & Qt.ControlModifier) {
+                    win.zoomByWheel(wheel);
+                    wheel.accepted = true;
+                    return;
+                }
+
+                viewScrollLinger.restart();
                 var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
                 var step = wheel.pixelDelta.y !== 0
                     ? wheel.pixelDelta.y

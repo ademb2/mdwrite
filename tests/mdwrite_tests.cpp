@@ -16,6 +16,8 @@
 #include <QQuickWindow>
 #include <QQuickStyle>
 #include <QQuickItem>
+#include <QMouseEvent>
+#include <QWheelEvent>
 #include <QQuickTextDocument>
 #include <QStandardPaths>
 #include <QClipboard>
@@ -954,6 +956,457 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(view, "clearSelection"));
         QVERIFY(!view->property("hasSelection").toBool());
         QCOMPARE(QGuiApplication::clipboard()->text(), copied);
+    }
+
+    void viewModeCtrlWheelZoomsInsteadOfScrolling() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("long.md"));
+        QByteArray contents;
+        for (int i = 0; i < 120; ++i) {
+            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                        + QByteArray::number(i) + ".\n\n";
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        backend.resetTextSize();
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        auto *view = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("markdownView")));
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        auto *select = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewSelect")));
+        QObject *bar = window->findChild<QObject *>(QStringLiteral("viewScrollBar"));
+        QObject *linger = window->findChild<QObject *>(QStringLiteral("viewScrollLinger"));
+        QVERIFY(view);
+        QVERIFY(scroll);
+        QVERIFY(select);
+        QVERIFY(bar);
+        QVERIFY(linger);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    > scroll->property("height").toDouble());
+
+        scroll->setProperty("contentY", 120.0);
+        QCOMPARE(scroll->property("contentY").toDouble(), 120.0);
+        QVERIFY(!linger->property("running").toBool());
+
+        const QPointF center = select->mapToScene(
+            QPointF(select->width() / 2, select->height() / 2));
+        QTest::mouseMove(window, center.toPoint());
+        const auto wheel = [&](Qt::KeyboardModifiers modifiers, int angleDelta) {
+            QWheelEvent event(center, window->mapToGlobal(center.toPoint()),
+                              QPoint(), QPoint(0, angleDelta), Qt::NoButton,
+                              modifiers, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(window, &event);
+        };
+
+        // Ctrl+wheel changes the text size, exactly as it does in edit mode,
+        // instead of scrolling the rendered page.
+        wheel(Qt::ControlModifier, 120);
+        QCOMPARE(backend.textScale(), 1.1);
+        QVERIFY(qAbs(scroll->property("contentY").toDouble() - 120.0) < 0.5);
+        QVERIFY(!linger->property("running").toBool());
+
+        // A plain wheel scrolls and keeps the vertical scrollbar on screen
+        // while the page is moving.
+        wheel(Qt::NoModifier, 120);
+        QVERIFY(scroll->property("contentY").toDouble() < 120.0);
+        QVERIFY(linger->property("running").toBool());
+        QVERIFY(bar->property("active").toBool());
+
+        backend.resetTextSize();
+    }
+
+    void viewModeKeyboardScrollingShowsTheScrollBar() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("long.md"));
+        QByteArray contents;
+        for (int i = 0; i < 120; ++i) {
+            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                        + QByteArray::number(i) + ".\n\n";
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        QObject *bar = window->findChild<QObject *>(QStringLiteral("viewScrollBar"));
+        QObject *linger = window->findChild<QObject *>(QStringLiteral("viewScrollLinger"));
+        QVERIFY(scroll);
+        QVERIFY(bar);
+        QVERIFY(linger);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    > scroll->property("height").toDouble());
+        QVERIFY(QMetaObject::invokeMethod(scroll, "forceActiveFocus"));
+        QTRY_VERIFY(scroll->property("activeFocus").toBool());
+
+        scroll->setProperty("contentY", 0.0);
+        QVERIFY(QMetaObject::invokeMethod(linger, "stop"));
+        QTest::keyClick(window, Qt::Key_PageDown);
+        QVERIFY(scroll->property("contentY").toDouble() > 0);
+        QVERIFY(linger->property("running").toBool());
+        QVERIFY(bar->property("active").toBool());
+
+        const qreal afterPage = scroll->property("contentY").toDouble();
+        QVERIFY(QMetaObject::invokeMethod(linger, "stop"));
+        QTest::keyClick(window, Qt::Key_End);
+        QVERIFY(scroll->property("contentY").toDouble() > afterPage);
+        QVERIFY(linger->property("running").toBool());
+    }
+
+    void viewModeCtrlShiftADoesNotSelectAll() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("# Title\n\nSome text.\n"), qint64(20));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        QVERIFY(view);
+        QVERIFY(scroll);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(QMetaObject::invokeMethod(scroll, "forceActiveFocus"));
+        QTRY_VERIFY(scroll->property("activeFocus").toBool());
+        QVERIFY(!view->property("hasSelection").toBool());
+
+        // Ctrl+A still selects the rendered document.
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QVERIFY(view->property("hasSelection").toBool());
+        QVERIFY(QMetaObject::invokeMethod(view, "clearSelection"));
+
+        // Ctrl+Shift+A belongs to the editor's own modifiers, not to the
+        // rendered view's Select All.
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(!view->property("hasSelection").toBool());
+    }
+
+    void viewModeRestoresFocusAfterClickingAndClosingShortcuts() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("# Title\n\nSome text.\n"), qint64(20));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        auto *editor = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("sourceEditor")));
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        auto *select = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewSelect")));
+        QObject *searchField = window->findChild<QObject *>(QStringLiteral("searchField"));
+        QObject *dialog = window->findChild<QObject *>(QStringLiteral("shortcutsDialog"));
+        QVERIFY(editor);
+        QVERIFY(scroll);
+        QVERIFY(select);
+        QVERIFY(searchField);
+        QVERIFY(dialog);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+
+        // A click inside the rendered page hands the keyboard back to the
+        // Flickable that owns scrolling and selection shortcuts, even when
+        // another control held it.
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, false)));
+        QTRY_VERIFY(searchField->property("activeFocus").toBool());
+        const QPointF center = select->mapToScene(
+            QPointF(select->width() / 2, select->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+        QTRY_VERIFY(scroll->property("activeFocus").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "closeSearch"));
+
+        // Closing the shortcut reference returns focus to the mode in use.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+        QTRY_VERIFY(!dialog->property("opened").toBool());
+        QTRY_VERIFY(scroll->property("activeFocus").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QTRY_VERIFY(editor->property("activeFocus").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+        QTRY_VERIFY(!dialog->property("opened").toBool());
+        QTRY_VERIFY(editor->property("activeFocus").toBool());
+    }
+
+    void viewSelectionMapsPointerCoordinatesInRtlLayouts() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        const auto restoreDirection = qScopeGuard(
+            [direction = QGuiApplication::layoutDirection()] {
+                QGuiApplication::setLayoutDirection(direction);
+            });
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QCOMPARE(QGuiApplication::layoutDirection(), Qt::RightToLeft);
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("line.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray contents(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        auto *markdownItem = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("markdownView")));
+        auto *markdown = qobject_cast<MarkdownView *>(
+            window->findChild<QObject *>(QStringLiteral("markdownView")));
+        auto *select = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewSelect")));
+        QVERIFY(markdownItem);
+        QVERIFY(markdown);
+        QVERIFY(select);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QTRY_VERIFY(markdown->contentHeight() > 0);
+
+        // The scrollbar side swaps, so viewSelect sits 16px further from the
+        // window edge than the document it selects into.
+        QTRY_VERIFY(qAbs((select->x() - markdownItem->x()) - 16.0) < 0.5);
+
+        const qreal y = markdown->topMargin() + 8;
+        QPointF start;
+        QPointF end;
+        QString expected;
+        QString direct;
+        for (qreal x = 80; x < select->width() - 200; x += 11) {
+            start = QPointF(x, y);
+            end = QPointF(x + 80, y);
+            const QPointF mappedStart = select->mapToItem(markdownItem, start);
+            const QPointF mappedEnd = select->mapToItem(markdownItem, end);
+
+            markdown->beginSelection(mappedStart.x(), mappedStart.y(), 1);
+            markdown->extendSelection(mappedEnd.x(), mappedEnd.y());
+            if (!markdown->hasSelection())
+                continue;
+            QGuiApplication::clipboard()->clear();
+            markdown->copySelection();
+            const QString mappedText = QGuiApplication::clipboard()->text();
+            if (mappedText.isEmpty())
+                continue;
+
+            // What a direct, unmapped pointer would have selected: the RTL
+            // scrollbar margin makes this the broken 16px-offset result.
+            markdown->beginSelection(start.x(), start.y(), 1);
+            markdown->extendSelection(end.x(), end.y());
+            QGuiApplication::clipboard()->clear();
+            markdown->copySelection();
+            const QString directText = QGuiApplication::clipboard()->text();
+            if (directText == mappedText)
+                continue;
+
+            expected = mappedText;
+            direct = directText;
+            break;
+        }
+        QVERIFY2(!expected.isEmpty(),
+                 "no pointer position distinguishes the mapped selection");
+        QVERIFY(expected != direct);
+
+        markdown->clearSelection();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier,
+                          select->mapToScene(start).toPoint());
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier,
+                            select->mapToScene(end).toPoint());
+        QGuiApplication::clipboard()->clear();
+        markdown->copySelection();
+        const QString observed = QGuiApplication::clipboard()->text();
+        QCOMPARE(observed, expected);
+        QVERIFY(observed != direct);
+    }
+
+    void draggingPastTheViewEdgeAutoscrollsSelection() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+
+        const QString path = directory.filePath(QStringLiteral("long.md"));
+        QByteArray contents;
+        for (int i = 0; i < 120; ++i) {
+            contents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                        + QByteArray::number(i) + ".\n\n";
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+
+        QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        auto *scroll = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewScroll")));
+        auto *select = qobject_cast<QQuickItem *>(
+            window->findChild<QObject *>(QStringLiteral("viewSelect")));
+        QObject *dragTimer = window->findChild<QObject *>(
+            QStringLiteral("viewDragScrollTimer"));
+        QVERIFY(view);
+        QVERIFY(scroll);
+        QVERIFY(select);
+        QVERIFY(dragTimer);
+
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    > scroll->property("height").toDouble());
+
+        const auto sendMouse = [&](QEvent::Type type, const QPointF &local,
+                                   Qt::MouseButton button, Qt::MouseButtons buttons) {
+            const QPointF scene = select->mapToScene(local);
+            QMouseEvent event(type, scene, window->mapToGlobal(scene.toPoint()),
+                              button, buttons, Qt::NoModifier);
+            QCoreApplication::sendEvent(window, &event);
+        };
+
+        // Dragging below the page keeps scrolling while the pointer rests
+        // outside the viewport, and the selection follows the document.
+        scroll->setProperty("contentY", 0.0);
+        const qreal centerX = select->width() / 2;
+        sendMouse(QEvent::MouseButtonPress, QPointF(centerX, select->height() - 20),
+                  Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, QPointF(centerX, select->height() + 20),
+                  Qt::NoButton, Qt::LeftButton);
+        QTRY_VERIFY(dragTimer->property("running").toBool());
+        QTRY_VERIFY(scroll->property("contentY").toDouble() > 0);
+        const qreal afterFirstScroll = scroll->property("contentY").toDouble();
+        QTest::qWait(120);
+        QVERIFY(scroll->property("contentY").toDouble() > afterFirstScroll);
+        QVERIFY(view->property("hasSelection").toBool());
+        sendMouse(QEvent::MouseButtonRelease, QPointF(centerX, select->height() + 20),
+                  Qt::LeftButton, Qt::NoButton);
+        QTRY_VERIFY(!dragTimer->property("running").toBool());
+
+        // Above the page scrolls the other way, until release as well.
+        QVERIFY(QMetaObject::invokeMethod(view, "clearSelection"));
+        scroll->setProperty("contentY", 400.0);
+        sendMouse(QEvent::MouseButtonPress, QPointF(centerX, 20),
+                  Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, QPointF(centerX, -20),
+                  Qt::NoButton, Qt::LeftButton);
+        QTRY_VERIFY(dragTimer->property("running").toBool());
+        QTRY_VERIFY(scroll->property("contentY").toDouble() < 400.0);
+        const qreal afterUpScroll = scroll->property("contentY").toDouble();
+        QTest::qWait(120);
+        QVERIFY(scroll->property("contentY").toDouble() < afterUpScroll);
+        sendMouse(QEvent::MouseButtonRelease, QPointF(centerX, -20),
+                  Qt::LeftButton, Qt::NoButton);
+        QTRY_VERIFY(!dragTimer->property("running").toBool());
     }
 
     void viewCoalescesRebuildStagesWithoutReparsing() {
