@@ -11,10 +11,13 @@ header row, quotes are indented, and images appear. Spacing follows the
 element: headings get generous air above and a smaller gap below, paragraphs a
 blank-ish line, table frames space around them, and list items sit together.
 Switch between the two with the eye/pencil button in the footer or `Ctrl+E`.
-Files open in edit mode so you can start typing straight away; the rendered
-view is there when you want to read. Text in the view is selectable: drag with
-the mouse, double-click for a word, triple-click for the paragraph, `Ctrl+A`
-for the whole document, and `Ctrl+C` to copy.
+Existing non-empty files open in the rendered view so you can read them straight
+away; new windows and empty or whitespace-only files open in edit mode so you
+can start typing. Reloading a file keeps the mode you are in (a file that has
+become empty returns to edit) and, in view mode, keeps your place in the
+document. Text in the view is selectable: drag with the mouse, double-click for
+a word, triple-click for the paragraph, `Ctrl+A` for the whole document, and
+`Ctrl+C` to copy.
 
 
 ## Install

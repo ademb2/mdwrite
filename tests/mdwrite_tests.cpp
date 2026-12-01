@@ -657,7 +657,7 @@ private slots:
         QVERIFY(!document->isUndoAvailable());
     }
 
-    void opensFilesInEditModeAndTogglesView() {
+    void opensFilledFilesInViewAndEmptyFilesInEdit() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
         QTemporaryDir directory;
@@ -669,6 +669,13 @@ private slots:
         QVERIFY(filled.open(QIODevice::WriteOnly));
         QCOMPARE(filled.write(contents), qint64(contents.size()));
         filled.close();
+
+        const QString whitespacePath = directory.filePath(QStringLiteral("whitespace.md"));
+        const QByteArray whitespace("  \n\n\t\n");
+        QFile whitespaceFile(whitespacePath);
+        QVERIFY(whitespaceFile.open(QIODevice::WriteOnly));
+        QCOMPARE(whitespaceFile.write(whitespace), qint64(whitespace.size()));
+        whitespaceFile.close();
 
         const QString emptyPath = directory.filePath(QStringLiteral("empty.md"));
         QFile empty(emptyPath);
@@ -695,22 +702,28 @@ private slots:
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(!view->property("visible").toBool());
 
-        // Opening a filled file also starts ready to write.
+        // A filled file opens as a rendered page.
         backend.open(QUrl::fromLocalFile(filledPath));
-        QVERIFY(window->property("editMode").toBool());
-        QVERIFY(editor->property("enabled").toBool());
-        QVERIFY(!view->property("visible").toBool());
-
-        // The mode button shows the rendered view.
-        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
         QVERIFY(view->property("visible").toBool());
         QVERIFY(!editor->property("enabled").toBool());
         QCOMPARE(view->property("text").toString(), QString::fromUtf8(contents));
         QVERIFY(view->property("contentHeight").toDouble() > 0);
 
-        // And returns to editing.
+        // The mode button returns to editing...
         QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("editMode").toBool());
+        QVERIFY(editor->property("enabled").toBool());
+        QVERIFY(!view->property("visible").toBool());
+
+        // ...and back to the rendered page.
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QVERIFY(!editor->property("enabled").toBool());
+
+        // A whitespace-only file is a page to write on, never a rendered page.
+        backend.open(QUrl::fromLocalFile(whitespacePath));
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(editor->property("enabled").toBool());
         QVERIFY(!view->property("visible").toBool());
@@ -724,25 +737,32 @@ private slots:
         QVERIFY(!view->property("visible").toBool());
     }
 
-    void reloadingKeepsViewModeAndOpeningAnotherFileReturnsToEdit() {
+    void reloadingKeepsTheModeAndScroll() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
 
-        const QString firstPath = directory.filePath(QStringLiteral("first.md"));
-        const QByteArray firstContents("# First\n\nSome text.\n");
-        QFile first(firstPath);
-        QVERIFY(first.open(QIODevice::WriteOnly));
-        QCOMPARE(first.write(firstContents), qint64(firstContents.size()));
-        first.close();
+        const auto writeFile = [](const QString &path, const QByteArray &contents) {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                return false;
+            const bool written = file.write(contents) == qint64(contents.size());
+            file.close();
+            return written;
+        };
 
-        const QString secondPath = directory.filePath(QStringLiteral("second.md"));
-        const QByteArray secondContents("# Second\n\nOther text.\n");
-        QFile second(secondPath);
-        QVERIFY(second.open(QIODevice::WriteOnly));
-        QCOMPARE(second.write(secondContents), qint64(secondContents.size()));
-        second.close();
+        QByteArray tallContents;
+        for (int i = 0; i < 120; ++i) {
+            tallContents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                            + QByteArray::number(i) + ".\n\n";
+        }
+        const QString tallPath = directory.filePath(QStringLiteral("tall.md"));
+        QVERIFY(writeFile(tallPath, tallContents));
+
+        const QString otherPath = directory.filePath(QStringLiteral("other.md"));
+        const QByteArray otherContents("# Second\n\nOther text.\n");
+        QVERIFY(writeFile(otherPath, otherContents));
 
         Backend backend;
         QQmlEngine engine;
@@ -756,28 +776,64 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
 
         QObject *view = window->findChild<QObject *>(QStringLiteral("markdownView"));
+        QObject *scroll = window->findChild<QObject *>(QStringLiteral("viewScroll"));
         QVERIFY(view);
+        QVERIFY(scroll);
 
-        // Reloading the file already on screen keeps the reader in view mode.
-        backend.open(QUrl::fromLocalFile(firstPath));
-        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
+        // A reload leaves an editor editing.
+        backend.open(QUrl::fromLocalFile(tallPath));
         QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("editMode").toBool());
         backend.reloadFromDisk();
-        QVERIFY(!window->property("editMode").toBool());
-        QVERIFY(view->property("visible").toBool());
-        QCOMPARE(view->property("text").toString(), QString::fromUtf8(firstContents));
-
-        // Opening a different filled file starts ready to write.
-        backend.open(QUrl::fromLocalFile(secondPath));
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(!view->property("visible").toBool());
 
-        // A reload that leaves the file empty returns to editing.
+        // A reload keeps a reader in view mode, at the same scroll offset.
         QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
-        QFile truncated(secondPath);
-        QVERIFY(truncated.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        truncated.close();
+        QTest::qWait(0);
+        QTRY_VERIFY(scroll->property("contentHeight").toDouble()
+                    > scroll->property("height").toDouble());
+        scroll->setProperty("contentY", 240.0);
+        QCOMPARE(scroll->property("contentY").toDouble(), 240.0);
+        backend.reloadFromDisk();
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QCOMPARE(view->property("text").toString(), QString::fromUtf8(tallContents));
+        QCOMPARE(scroll->property("contentY").toDouble(), 240.0);
+
+        // A shorter document clamps the kept scroll offset instead of
+        // jumping to the top.
+        QByteArray mediumContents;
+        for (int i = 0; i < 60; ++i) {
+            mediumContents += "# Heading " + QByteArray::number(i) + "\n\nParagraph "
+                              + QByteArray::number(i) + ".\n\n";
+        }
+        QVERIFY(writeFile(tallPath, mediumContents));
+        const qreal oldMax = scroll->property("contentHeight").toDouble()
+                             - scroll->property("height").toDouble();
+        QVERIFY(oldMax > 0);
+        scroll->setProperty("contentY", oldMax);
+        const qreal oldContentY = scroll->property("contentY").toDouble();
+        backend.reloadFromDisk();
+        QTRY_COMPARE(view->property("text").toString(), QString::fromUtf8(mediumContents));
+        const qreal newMax = scroll->property("contentHeight").toDouble()
+                             - scroll->property("height").toDouble();
+        QVERIFY(newMax > 0);
+        QVERIFY(newMax < oldContentY);
+        QTRY_VERIFY(qAbs(scroll->property("contentY").toDouble() - newMax) < 1.0);
+        QVERIFY(scroll->property("contentY").toDouble() > 0);
+
+        // Opening a different file starts its rendered page at the top.
+        backend.open(QUrl::fromLocalFile(otherPath));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
+        QCOMPARE(view->property("text").toString(), QString::fromUtf8(otherContents));
+        QCOMPARE(scroll->property("contentY").toDouble(), 0.0);
+
+        // A reload that leaves the file empty returns to editing.
+        QVERIFY(writeFile(otherPath, QByteArray()));
         backend.reloadFromDisk();
         QVERIFY(window->property("editMode").toBool());
         QVERIFY(!view->property("visible").toBool());
@@ -810,6 +866,9 @@ private slots:
         QVERIFY(view);
 
         backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("editMode").toBool());
         QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, true)));
         QVERIFY(window->property("searchOpen").toBool());
         QVERIFY(window->property("replaceOpen").toBool());
@@ -819,6 +878,14 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
         QVERIFY(view->property("visible").toBool());
+        QVERIFY(!window->property("searchOpen").toBool());
+        QVERIFY(!window->property("replaceOpen").toBool());
+
+        // Calling setEditMode(false) while already in view still closes a bar
+        // that was opened directly.
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, true)));
+        QVERIFY(window->property("searchOpen").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("searchOpen").toBool());
         QVERIFY(!window->property("replaceOpen").toBool());
     }
@@ -851,9 +918,8 @@ private slots:
         QVERIFY(view);
 
         backend.open(QUrl::fromLocalFile(path));
-        QVERIFY(window->property("editMode").toBool());
-        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, false)));
         QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(view->property("visible").toBool());
         QVERIFY(!view->property("hasSelection").toBool());
 
         QGuiApplication::clipboard()->clear();
@@ -1049,14 +1115,21 @@ private slots:
         QVERIFY(editor && searchField && replaceField && replaceAllButton);
 
         backend.open(QUrl::fromLocalFile(firstPath));
+        QVERIFY(!window->property("editMode").toBool());
         QTest::keyClick(window, Qt::Key_H, Qt::ControlModifier);
         searchField->setProperty("text", QStringLiteral("foo"));
         QMetaObject::invokeMethod(window, "flushSearch");
         QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 8}));
 
-        // Opening another file while Find & Replace is open must refresh the
-        // match offsets instead of acting on the previous file's positions.
+        // Opening another filled file switches to view, which closes Find &
+        // Replace. Reopening it searches the new file at its own offsets
+        // instead of acting on the previous file's positions.
         backend.open(QUrl::fromLocalFile(secondPath));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(!window->property("searchOpen").toBool());
+        QVERIFY(!window->property("replaceOpen").toBool());
+        QTest::keyClick(window, Qt::Key_H, Qt::ControlModifier);
+        QVERIFY(window->property("searchOpen").toBool());
         QCOMPARE(window->property("searchMatches").toList(), QVariantList({7}));
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         replaceField->setProperty("text", QStringLiteral("baz"));
@@ -1075,8 +1148,18 @@ private slots:
         writeFile(offsetA, "0123456789\nfoo");
         writeFile(offsetB, "foo\n012345\nfoo\nbar");
         backend.open(QUrl::fromLocalFile(offsetA));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(!window->property("searchOpen").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, true)));
         QCOMPARE(window->property("searchMatches").toList(), QVariantList({11}));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         backend.open(QUrl::fromLocalFile(offsetB));
+        QVERIFY(!window->property("editMode").toBool());
+        QVERIFY(!window->property("searchOpen").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "setEditMode", Q_ARG(QVariant, true)));
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearch", Q_ARG(QVariant, true)));
+        QVERIFY(QMetaObject::invokeMethod(window, "updateSearch", Q_ARG(QVariant, true)));
         QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 11}));
         QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
         auto *quickDocument = qobject_cast<QQuickTextDocument *>(
