@@ -2,7 +2,9 @@
 
 #include <QColor>
 #include <QFont>
+#include <QHash>
 #include <QQuickPaintedItem>
+#include <QSizeF>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QUrl>
@@ -127,6 +129,8 @@ private:
     void updateContentHeight() const;
     void notifyContentHeightChanged();
     void styleDocument() const;
+    void clampImages() const;
+    QSizeF naturalImageSize(const QString &name) const;
 
     QString m_text;
     QUrl m_baseUrl;
@@ -146,6 +150,7 @@ private:
     mutable int m_parseCount = 0;
     mutable QTextDocument m_document;
     mutable QTextCursor m_selectionCursor;
+    mutable QHash<QString, QSizeF> m_imageSizes;
     int m_selectionAnchor = 0;
     // Each stage of a rebuild is independent: parsing replaces the document,
     // styling repaints its formats, and layout only changes the width and

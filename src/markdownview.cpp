@@ -4,13 +4,17 @@
 #include <QClipboard>
 #include <QFont>
 #include <QGuiApplication>
+#include <QImage>
+#include <QList>
 #include <QPainter>
 #include <QPalette>
+#include <QPair>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QTextDocumentFragment>
 #include <QTextFrame>
+#include <QTextImageFormat>
 #include <QTextTable>
 #include <QtQml>
 
@@ -35,6 +39,14 @@ void appendTables(QTextFrame *frame, QList<QTextTable *> &tables) {
             tables.append(table);
         appendTables(child, tables);
     }
+}
+
+// A fenced block keeps its BlockCodeFence property even after its
+// nonBreakableLines flag is cleared so long lines can wrap. Indented code
+// blocks only ever carry the non-breakable flag.
+bool isCodeBlock(const QTextBlock &block) {
+    const QTextBlockFormat format = block.blockFormat();
+    return format.hasProperty(QTextFormat::BlockCodeFence) || format.nonBreakableLines();
 }
 
 } // namespace
@@ -320,6 +332,7 @@ void MarkdownView::ensureUpToDate() const {
         m_document.setBaseUrl(m_baseUrl);
         m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
         ++m_parseCount;
+        m_imageSizes.clear();
         // A new parse starts from the importer's plain formats.
         m_styleDirty = true;
         m_layoutDirty = true;
@@ -335,6 +348,7 @@ void MarkdownView::ensureUpToDate() const {
     if (m_layoutDirty) {
         m_layoutDirty = false;
         m_document.setTextWidth(qMax<qreal>(1, m_columnWidth));
+        clampImages();
     }
 
     m_rebuilding = false;
@@ -435,30 +449,50 @@ void MarkdownView::styleDocument() const {
 
     bool firstContentBlock = true;
     for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
-        // Qt's importer gives links a fixed blue; take the theme's color.
-        for (auto it = block.begin(); !it.atEnd(); ++it) {
-            const QTextFragment fragment = it.fragment();
-            if (!fragment.isValid() || !fragment.charFormat().isAnchor())
-                continue;
-            QTextCursor cursor(block);
-            cursor.setPosition(fragment.position());
-            cursor.setPosition(fragment.position() + fragment.length(),
-                               QTextCursor::KeepAnchor);
-            QTextCharFormat format;
-            format.setForeground(link);
-            format.setFontUnderline(true);
-            cursor.mergeCharFormat(format);
-        }
-
         QTextBlockFormat format = block.blockFormat();
         const bool inTable = QTextCursor(block).currentTable() != nullptr;
         const bool empty = block.text().trimmed().isEmpty();
         const bool rule = format.hasProperty(QTextFormat::BlockTrailingHorizontalRulerWidth);
-        // Qt marks fenced code blocks as non-breakable lines; reading their
-        // first fragment is not safe before the document has a layout.
-        const bool code = format.nonBreakableLines();
+        // Check the code flags before the empty test: a blank line inside a
+        // fence is an empty block that still belongs to the code block.
+        const bool fenced = format.hasProperty(QTextFormat::BlockCodeFence);
+        const bool code = fenced || format.nonBreakableLines();
         QTextList *list = QTextCursor(block).currentList();
-        const bool quote = format.leftMargin() > 0;
+        const bool quote = format.intProperty(QTextFormat::BlockQuoteLevel) > 0;
+        const bool previousCode = block.previous().isValid() && isCodeBlock(block.previous());
+        const bool nextCode = block.next().isValid() && isCodeBlock(block.next());
+
+        // Qt's importer gives links a fixed blue; take the theme's color.
+        // Inline code outside a fence gets the same panel shade as tables so
+        // it stays distinct even when prose already uses a monospace font.
+        QList<QPair<int, int>> inlineCode;
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid())
+                continue;
+            if (fragment.charFormat().isAnchor()) {
+                QTextCursor cursor(block);
+                cursor.setPosition(fragment.position());
+                cursor.setPosition(fragment.position() + fragment.length(),
+                                   QTextCursor::KeepAnchor);
+                QTextCharFormat linkFormat;
+                linkFormat.setForeground(link);
+                linkFormat.setFontUnderline(true);
+                cursor.mergeCharFormat(linkFormat);
+            }
+            if (!code && fragment.charFormat().fontFixedPitch())
+                inlineCode.append(qMakePair(fragment.position(), fragment.length()));
+        }
+        if (!inlineCode.isEmpty()) {
+            QTextCharFormat codeFormat;
+            codeFormat.setBackground(header);
+            for (const auto &range : inlineCode) {
+                QTextCursor cursor(block);
+                cursor.setPosition(range.first);
+                cursor.setPosition(range.first + range.second, QTextCursor::KeepAnchor);
+                cursor.mergeCharFormat(codeFormat);
+            }
+        }
 
         qreal top = 0;
         qreal bottom = 0.8 * em;
@@ -466,6 +500,16 @@ void MarkdownView::styleDocument() const {
             // Cell padding is the table's spacing; block margins here would
             // stretch every row.
             top = bottom = 0;
+        } else if (code) {
+            // Code lines read as one panel: gap before the first and after
+            // the last, but nothing between (blank lines included).
+            top = previousCode ? 0 : 0.8 * em;
+            bottom = nextCode ? 0 : 0.9 * em;
+            format.setBackground(header);
+            // Fenced code keeps BlockCodeFence, so it is safe to let long
+            // lines wrap inside the reading column after this detection.
+            if (fenced)
+                format.setNonBreakableLines(false);
         } else if (empty && !rule) {
             // The importer leaves empty blocks around tables and code; they
             // must not add space on top of the element's own margins.
@@ -478,22 +522,21 @@ void MarkdownView::styleDocument() const {
             case 4: top = 0.85 * em; bottom = 0.45 * em; break;
             default: top = 0.75 * em; bottom = 0.4 * em; break;
             }
-        } else if (code) {
-            top = 0.8 * em;
-            bottom = 0.9 * em;
         } else if (rule) {
             top = 0.9 * em;
             bottom = 0.9 * em;
-        } else if (quote) {
-            bottom = 0.6 * em;
         } else if (list) {
             // Items in one list read as a block: no gap between them, then a
-            // paragraph-sized gap after the last item.
+            // paragraph-sized gap after the last item. Nested lists use their
+            // own QTextList, so only a block that leaves lists entirely ends
+            // the group.
             top = 0;
             bottom = 0;
             const QTextBlock next = block.next();
-            if (!next.isValid() || QTextCursor(next).currentList() != list)
+            if (!next.isValid() || QTextCursor(next).currentList() == nullptr)
                 bottom = 0.8 * em;
+        } else if (quote) {
+            bottom = 0.6 * em;
         }
 
         // The view already supplies the page's top margin, so the first
@@ -513,6 +556,69 @@ void MarkdownView::styleDocument() const {
         cursor.setBlockFormat(format);
     }
     styleEdit.endEditBlock();
+}
+
+QSizeF MarkdownView::naturalImageSize(const QString &name) const {
+    QUrl url(name);
+    if (url.isRelative() && m_baseUrl.isValid())
+        url = m_baseUrl.resolved(url);
+    const QString key = url.isValid() ? url.toString() : name;
+    const auto cached = m_imageSizes.constFind(key);
+    if (cached != m_imageSizes.constEnd())
+        return cached.value();
+
+    QSizeF size;
+    const QVariant resource = m_document.resource(QTextDocument::ImageResource, url);
+    if (resource.canConvert<QImage>()) {
+        const QImage image = resource.value<QImage>();
+        if (!image.isNull())
+            size = QSizeF(image.width(), image.height());
+    }
+    m_imageSizes.insert(key, size);
+    return size;
+}
+
+// Images arrive at their natural size but must never spill out of the
+// reading column. The natural sizes are cached, so a width change only
+// re-clamps the formats and never parses the Markdown again.
+void MarkdownView::clampImages() const {
+    struct PendingImage {
+        int position;
+        int length;
+        QTextImageFormat format;
+    };
+    QList<PendingImage> pending;
+    for (QTextBlock block = m_document.begin(); block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid() || !fragment.charFormat().isImageFormat())
+                continue;
+            QTextImageFormat image = fragment.charFormat().toImageFormat();
+            const QSizeF natural = naturalImageSize(image.name());
+            if (!natural.isValid() || natural.width() <= 0 || natural.height() <= 0)
+                continue;
+
+            const qreal width = qMin(natural.width(), qMax<qreal>(1, m_columnWidth));
+            const qreal height = natural.height() * width / natural.width();
+            if (qFuzzyCompare(image.width(), width) && qFuzzyCompare(image.height(), height))
+                continue;
+            image.setWidth(width);
+            image.setHeight(height);
+            pending.append({fragment.position(), fragment.length(), image});
+        }
+    }
+    if (pending.isEmpty())
+        return;
+
+    QTextCursor edit(&m_document);
+    edit.beginEditBlock();
+    for (const PendingImage &image : pending) {
+        QTextCursor cursor(&m_document);
+        cursor.setPosition(image.position);
+        cursor.setPosition(image.position + image.length, QTextCursor::KeepAnchor);
+        cursor.mergeCharFormat(image.format);
+    }
+    edit.endEditBlock();
 }
 
 void MarkdownView::paint(QPainter *painter) {
