@@ -39,9 +39,13 @@ ApplicationWindow {
         Math.max(0, width - 48))
     property bool closeConfirmed: false
     // Edit shows the Markdown source; view shows it rendered (tables,
-    // headings, images). New documents start in edit; opened non-empty files
-    // start in view.
+    // headings, images). Opening a file starts in edit so the writer can type
+    // immediately; view is opt-in.
     property bool editMode: true
+    // The file whose onFileOpened has already run, so a reload of that file
+    // can keep the mode the writer chose while a newly opened file starts in
+    // edit.
+    property string openedFileUrl: ""
     property bool searchOpen: false
     property bool searchUpdating: false
     property bool searchReplacing: false
@@ -131,6 +135,10 @@ ApplicationWindow {
                     editor.forceActiveFocus();
             });
         } else {
+            // Search acts on the editor, which view mode hides, so its bar
+            // must not stay open over the rendered document.
+            if (win.searchOpen)
+                win.closeSearch();
             var editSpan = Math.max(0, editorFlick.contentHeight - editorFlick.height);
             var editRatio = editSpan > 0 ? editorFlick.contentY / editSpan : 0;
             editMode = false;
@@ -384,12 +392,19 @@ ApplicationWindow {
 
         // Inserting the file leaves the caret at its end; start at the top.
         function onFileOpened() {
+            const text = backend.documentText();
+            const fileUrl = backend.fileUrl.toString();
+            // A reload of the file already on screen keeps the reader in the
+            // mode they chose; a different file opens ready to write.
+            const reloading = win.openedFileUrl === fileUrl;
+            win.openedFileUrl = fileUrl;
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
-            // A filled file opens as a rendered document; an empty one is a
-            // place to start writing. Files named on the command line that do
-            // not exist yet never reach here and stay in edit.
-            win.setEditMode(backend.documentText().trim().length === 0);
+            // An empty file is a place to start writing, never a rendered
+            // page. Files named on the command line that do not exist yet
+            // never reach here and stay in edit.
+            if (!reloading || text.trim().length === 0)
+                win.setEditMode(true);
             viewFlick.contentY = 0;
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;

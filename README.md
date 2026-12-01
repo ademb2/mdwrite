@@ -11,10 +11,10 @@ header row, quotes are indented, and images appear. Spacing follows the
 element: headings get generous air above and a smaller gap below, paragraphs a
 blank-ish line, table frames space around them, and list items sit together.
 Switch between the two with the eye/pencil button in the footer or `Ctrl+E`.
-New and empty documents open in edit mode; opening a filled Markdown file
-opens it in view mode. Text in the view is selectable: drag with the mouse,
-double-click for a word, triple-click for the paragraph, `Ctrl+A` for the whole
-document, and `Ctrl+C` to copy.
+Files open in edit mode so you can start typing straight away; the rendered
+view is there when you want to read. Text in the view is selectable: drag with
+the mouse, double-click for a word, triple-click for the paragraph, `Ctrl+A`
+for the whole document, and `Ctrl+C` to copy.
 
 
 ## Install
