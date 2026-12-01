@@ -5,8 +5,10 @@
 #include <QSemaphore>
 #include <QFont>
 #include <QAbstractTextDocumentLayout>
+#include <QImage>
 #include <QTextBlock>
 #include <QTextDocument>
+#include <QTextImageFormat>
 #include <QTextLayout>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -1052,6 +1054,187 @@ private slots:
         QVERIFY(!selectionDuringNotification);
         QVERIFY(finalHeight > firstHeight);
         QCOMPARE(heightDuringNotification, finalHeight);
+    }
+
+    void viewLaysOutFencedCodeAsOneWrappedBlock() {
+        MarkdownView view;
+        view.setColumnWidth(400);
+        view.setHeaderColor(QColor(QStringLiteral("#eeeeee")));
+        const QString longLine(120, QLatin1Char('a'));
+        view.setText(QStringLiteral("intro\n\n```\n") + longLine
+                     + QStringLiteral("\n\nthird\n```\n\noutro\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        QList<QTextBlock> code;
+        for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
+            if (block.blockFormat().hasProperty(QTextFormat::BlockCodeFence))
+                code.append(block);
+        }
+        QCOMPARE(code.size(), 3);
+        const QTextBlock first = code.at(0);
+        const QTextBlock blank = code.at(1);
+        const QTextBlock last = code.at(2);
+        QCOMPARE(first.text(), longLine);
+        QVERIFY(blank.text().isEmpty());
+        QCOMPARE(last.text(), QStringLiteral("third"));
+
+        // Blank lines inside a fence stay part of the code block.
+        QVERIFY(blank.blockFormat().nonBreakableLines() == false);
+        const qreal em = qMax<qreal>(1, view.fontPixelSize());
+        const QColor header(QStringLiteral("#eeeeee"));
+        for (const QTextBlock &block : code)
+            QCOMPARE(block.blockFormat().background().color(), header);
+
+        // Only the first line carries the top gap and only the last carries
+        // the bottom gap, so consecutive code lines stay tight.
+        QVERIFY(qAbs(first.blockFormat().topMargin() - 0.8 * em) < 0.01);
+        QCOMPARE(first.blockFormat().bottomMargin(), 0.0);
+        QCOMPARE(blank.blockFormat().topMargin(), 0.0);
+        QCOMPARE(blank.blockFormat().bottomMargin(), 0.0);
+        QCOMPARE(last.blockFormat().topMargin(), 0.0);
+        QVERIFY(qAbs(last.blockFormat().bottomMargin() - 0.9 * em) < 0.01);
+
+        // A long code line wraps inside the reading column instead of
+        // spilling out of it.
+        QVERIFY(first.layout());
+        QVERIFY(first.layout()->lineCount() > 1);
+        for (int line = 0; line < first.layout()->lineCount(); ++line)
+            QVERIFY(first.layout()->lineAt(line).width() <= view.columnWidth());
+    }
+
+    void viewShadesInlineCodeWithoutShadingProse() {
+        MarkdownView view;
+        view.setHeaderColor(QColor(QStringLiteral("#dddddd")));
+        view.setText(QStringLiteral("plain `inline` text\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        QTextCharFormat prose;
+        QTextCharFormat inlineCode;
+        const QTextBlock block = view.m_document.begin();
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid())
+                continue;
+            if (fragment.text() == QStringLiteral("inline"))
+                inlineCode = fragment.charFormat();
+            else if (fragment.text() == QStringLiteral("plain "))
+                prose = fragment.charFormat();
+        }
+        QVERIFY(inlineCode.isValid());
+        QVERIFY(prose.isValid());
+        QCOMPARE(inlineCode.background().color(), QColor(QStringLiteral("#dddddd")));
+        QVERIFY(prose.background().style() == Qt::NoBrush);
+    }
+
+    void viewKeepsNestedListsTight() {
+        MarkdownView view;
+        view.setColumnWidth(520);
+        view.setText(QStringLiteral("- one\n- two\n  - two a\n  - two b\n- three\n\nAfter\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        auto find = [&](const QString &text) {
+            for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
+                if (block.text() == text)
+                    return block;
+            }
+            return QTextBlock();
+        };
+        const QTextBlock one = find(QStringLiteral("one"));
+        const QTextBlock two = find(QStringLiteral("two"));
+        const QTextBlock twoA = find(QStringLiteral("two a"));
+        const QTextBlock twoB = find(QStringLiteral("two b"));
+        const QTextBlock three = find(QStringLiteral("three"));
+        for (const QTextBlock &block : {one, two, twoA, twoB, three}) {
+            QVERIFY(block.isValid());
+            QVERIFY(QTextCursor(block).currentList() != nullptr);
+            QCOMPARE(block.blockFormat().topMargin(), 0.0);
+        }
+
+        // Nested sub-lists belong to the surrounding list rhythm: no gap
+        // appears before or after them.
+        QCOMPARE(one.blockFormat().bottomMargin(), 0.0);
+        QCOMPARE(two.blockFormat().bottomMargin(), 0.0);
+        QCOMPARE(twoA.blockFormat().bottomMargin(), 0.0);
+        QCOMPARE(twoB.blockFormat().bottomMargin(), 0.0);
+        QVERIFY(three.blockFormat().bottomMargin() > 0);
+    }
+
+    void viewTreatsListsInsideBlockquotesAsLists() {
+        MarkdownView view;
+        view.setColumnWidth(520);
+        view.setText(QStringLiteral("> paragraph\n>\n> - one\n> - two\n\nAfter\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        auto find = [&](const QString &text) {
+            for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
+                if (block.text() == text)
+                    return block;
+            }
+            return QTextBlock();
+        };
+        const QTextBlock quote = find(QStringLiteral("paragraph"));
+        const QTextBlock one = find(QStringLiteral("one"));
+        const QTextBlock two = find(QStringLiteral("two"));
+        QVERIFY(quote.isValid());
+        QVERIFY(one.isValid());
+        QVERIFY(two.isValid());
+        QVERIFY(quote.blockFormat().intProperty(QTextFormat::BlockQuoteLevel) > 0);
+        QVERIFY(QTextCursor(one).currentList() != nullptr);
+        QVERIFY(QTextCursor(two).currentList() != nullptr);
+
+        const qreal em = qMax<qreal>(1, view.fontPixelSize());
+        // The quote itself gets quote spacing, but its list uses list
+        // spacing: items sit together and the list ends with a full gap.
+        QVERIFY(qAbs(quote.blockFormat().bottomMargin() - 0.6 * em) < 0.01);
+        QCOMPARE(one.blockFormat().bottomMargin(), 0.0);
+        QVERIFY(qAbs(two.blockFormat().bottomMargin() - 0.8 * em) < 0.01);
+    }
+
+    void viewClampsWideImagesAndRestoresNaturalWidth() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QImage image(1200, 300, QImage::Format_ARGB32);
+        image.fill(Qt::red);
+        const QString imagePath = directory.filePath(QStringLiteral("wide.png"));
+        QVERIFY(image.save(imagePath));
+
+        MarkdownView view;
+        view.setBaseUrl(QUrl::fromLocalFile(directory.filePath(QStringLiteral("notes.md"))));
+        view.setColumnWidth(400);
+        view.setText(QStringLiteral("before\n\n![wide](wide.png)\n\nafter\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        auto imageFormat = [&]() {
+            for (QTextBlock block = view.m_document.begin(); block.isValid(); block = block.next()) {
+                for (auto it = block.begin(); !it.atEnd(); ++it) {
+                    const QTextFragment fragment = it.fragment();
+                    if (fragment.isValid() && fragment.charFormat().isImageFormat())
+                        return fragment.charFormat().toImageFormat();
+                }
+            }
+            return QTextImageFormat();
+        };
+
+        const QTextImageFormat clamped = imageFormat();
+        QVERIFY(clamped.isValid());
+        QVERIFY(qAbs(clamped.width() - 400.0) < 0.01);
+        QVERIFY(qAbs(clamped.height() - 100.0) < 0.01);
+
+        const int parsed = view.parseCountForTest();
+        view.setColumnWidth(800);
+        QVERIFY(view.contentHeight() > 0);
+        QCOMPARE(view.parseCountForTest(), parsed);
+        const QTextImageFormat wider = imageFormat();
+        QVERIFY(qAbs(wider.width() - 800.0) < 0.01);
+        QVERIFY(qAbs(wider.height() - 200.0) < 0.01);
+
+        // Never upscale past the image's natural size.
+        view.setColumnWidth(2000);
+        QVERIFY(view.contentHeight() > 0);
+        QCOMPARE(view.parseCountForTest(), parsed);
+        const QTextImageFormat natural = imageFormat();
+        QVERIFY(qAbs(natural.width() - 1200.0) < 0.01);
+        QVERIFY(qAbs(natural.height() - 300.0) < 0.01);
     }
 
     void renderedViewFollowsLiveTheme() {
