@@ -177,8 +177,11 @@ void MarkdownView::setTopMargin(qreal margin) {
         return;
 
     m_topMargin = margin;
-    // The page height moves with the margin, but the document does not.
-    updateContentHeight();
+    // The page height moves with the margin, but the document does not. If a
+    // rebuild is already pending, measuring the stale document would publish a
+    // height the rebuild immediately replaces; let it compute the height once.
+    if (!m_markdownDirty && !m_styleDirty && !m_layoutDirty)
+        updateContentHeight();
     update();
     emit topMarginChanged();
 }
@@ -196,7 +199,7 @@ void MarkdownView::setScrollY(qreal y) {
 // Turns a point in this item into the nearest character position in the
 // document. Points outside the text (in a margin, or above/below it) clamp to
 // the closest edge, so dragging past the end keeps extending the selection.
-int MarkdownView::positionAt(qreal x, qreal y) {
+int MarkdownView::positionAt(qreal x, qreal y) const {
     ensureUpToDate();
     const qreal left = qMax<qreal>(0, (width() - m_columnWidth) / 2.0);
     const qreal documentHeight = qMax<qreal>(1, m_document.size().height());
@@ -296,27 +299,27 @@ void MarkdownView::flushRebuild() {
 // parses and styles the document at most once. Anything that reads the view
 // calls this first, keeping the exposed state synchronous for callers and
 // tests even before the queued call runs.
-void MarkdownView::ensureUpToDate() {
+void MarkdownView::ensureUpToDate() const {
     if (m_rebuilding || (!m_markdownDirty && !m_styleDirty && !m_layoutDirty))
         return;
 
     m_rebuilding = true;
-    bool parsed = false;
+    bool selectionCleared = false;
 
     if (m_markdownDirty) {
         m_markdownDirty = false;
         if (!m_selectionCursor.isNull()) {
             // The document is about to be replaced; old positions no longer
-            // mean anything.
+            // mean anything. Announce it once the rebuild is complete so
+            // listeners never observe the half-built document.
             m_selectionCursor = QTextCursor();
-            emit selectionChanged();
+            selectionCleared = true;
         }
         m_document.setDocumentMargin(0);
         m_document.setDefaultFont(documentFont());
         m_document.setBaseUrl(m_baseUrl);
         m_document.setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
         ++m_parseCount;
-        parsed = true;
         // A new parse starts from the importer's plain formats.
         m_styleDirty = true;
         m_layoutDirty = true;
@@ -336,19 +339,21 @@ void MarkdownView::ensureUpToDate() {
 
     m_rebuilding = false;
     updateContentHeight();
-    update();
-    if (parsed)
-        emit parseCountChanged();
+    MarkdownView *self = const_cast<MarkdownView *>(this);
+    self->update();
+    if (selectionCleared)
+        self->selectionChanged();
 }
 
-void MarkdownView::updateContentHeight() {
+void MarkdownView::updateContentHeight() const {
     const qreal contentHeight = m_topMargin + m_document.size().height() + 96;
     if (qFuzzyCompare(contentHeight, m_contentHeight))
         return;
 
     m_contentHeight = contentHeight;
+    MarkdownView *self = const_cast<MarkdownView *>(this);
     if (!m_readingContentHeight) {
-        emit contentHeightChanged();
+        self->contentHeightChanged();
         return;
     }
 
@@ -359,7 +364,7 @@ void MarkdownView::updateContentHeight() {
         return;
 
     m_contentHeightNotifyPending = true;
-    QMetaObject::invokeMethod(this, &MarkdownView::notifyContentHeightChanged,
+    QMetaObject::invokeMethod(self, &MarkdownView::notifyContentHeightChanged,
                               Qt::QueuedConnection);
 }
 
@@ -382,7 +387,7 @@ void MarkdownView::notifyContentHeightChanged() {
 //
 // Margins add up in QTextDocument, so the numbers describe the half-gap each
 // element contributes and adjacent elements share the space between them.
-void MarkdownView::styleDocument() {
+void MarkdownView::styleDocument() const {
     // Each format change invalidates the document layout, and the view has
     // already been painted once by the time a file arrives, so on a large
     // document every block would relayout the whole page again. One edit

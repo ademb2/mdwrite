@@ -881,27 +881,27 @@ private slots:
 
         // Reading the view flushes the queued rebuild once, not once per
         // setter, so callers never see a half-built document.
-        const int parsed = view.property("parseCount").toInt();
+        const int parsed = view.parseCountForTest();
         QCOMPARE(parsed, 1);
         QVERIFY(view.property("contentHeight").toDouble() > 0);
 
         view.setText(QStringLiteral("# Title\n\nShort.\n"));
-        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QCOMPARE(view.parseCountForTest(), parsed + 1);
         const qreal shortHeight = view.property("contentHeight").toDouble();
 
         // Margins and widths relayout the existing parse; they do not parse
         // the Markdown again.
         view.setTopMargin(80);
-        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QCOMPARE(view.parseCountForTest(), parsed + 1);
         QVERIFY(view.property("contentHeight").toDouble() > shortHeight);
         view.setColumnWidth(240);
-        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QCOMPARE(view.parseCountForTest(), parsed + 1);
 
         // Theme colors restyle in place as well.
         view.setTextColor(QColor(QStringLiteral("#222222")));
         view.setAccentColor(QColor(QStringLiteral("#334455")));
         view.setHeaderColor(QColor(QStringLiteral("#f4f4f4")));
-        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QCOMPARE(view.parseCountForTest(), parsed + 1);
 
         // A parse would drop the selection; these updates must keep it.
         view.selectAll();
@@ -910,8 +910,78 @@ private slots:
         view.setProperty("selectionTextColor", QColor(QStringLiteral("#fafafa")));
         view.setTopMargin(96);
         view.setColumnWidth(300);
-        QCOMPARE(view.property("parseCount").toInt(), parsed + 1);
+        QCOMPARE(view.parseCountForTest(), parsed + 1);
         QVERIFY(view.property("hasSelection").toBool());
+    }
+
+    void viewAccessorsRemainConst() {
+        MarkdownView view;
+        view.setText(QStringLiteral("# Const\n\nbody text\n"));
+
+        // Const callers such as linkAt() must be able to flush pending
+        // changes, read the height and hit-test without dropping const.
+        const MarkdownView &constView = view;
+        QVERIFY(constView.contentHeight() > 0);
+        QVERIFY(!constView.hasSelection());
+        constView.ensureUpToDate();
+        QVERIFY(constView.positionAt(0, 0) >= 0);
+    }
+
+    void viewSkipsContentHeightUpdateWhileRebuildIsPending() {
+        MarkdownView view;
+        view.setColumnWidth(520);
+        view.setTopMargin(42);
+        view.setText(QStringLiteral("# Title\n\nSome **bold** text.\n"));
+        QVERIFY(view.contentHeight() > 0);
+
+        // Leave a parse and layout pending, then move the margin before
+        // anything reads the view. A dirty document must not be measured to
+        // publish a height that the pending rebuild will immediately replace.
+        view.setText(QStringLiteral("# Title\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n"));
+        QSignalSpy heightSpy(&view, &MarkdownView::contentHeightChanged);
+        view.setTopMargin(80);
+        QCOMPARE(heightSpy.count(), 0);
+
+        // The pending rebuild publishes the one final height, deferred so a
+        // binding read cannot look like a binding loop.
+        const qreal finalHeight = view.contentHeight();
+        QCOMPARE(heightSpy.count(), 0);
+        QCoreApplication::processEvents();
+        QCOMPARE(heightSpy.count(), 1);
+        QVERIFY(finalHeight > 0);
+
+        // With a clean document the margin still updates the height at once.
+        view.setTopMargin(60);
+        QCOMPARE(heightSpy.count(), 2);
+        QVERIFY(view.contentHeight() < finalHeight);
+    }
+
+    void viewDefersSelectionNotificationUntilRebuildFinishes() {
+        MarkdownView view;
+        view.setColumnWidth(420);
+        view.setText(QStringLiteral("# One\n\nshort\n"));
+        const qreal firstHeight = view.contentHeight();
+        view.selectAll();
+        QVERIFY(view.hasSelection());
+
+        qreal heightDuringNotification = -1;
+        bool selectionDuringNotification = true;
+        int notifications = 0;
+        QObject::connect(&view, &MarkdownView::selectionChanged, &view, [&]() {
+            ++notifications;
+            // A listener that reads the view must see the finished rebuild,
+            // not the stale document that is about to be replaced.
+            heightDuringNotification = view.contentHeight();
+            selectionDuringNotification = view.hasSelection();
+        });
+
+        view.setText(QStringLiteral("# Two\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n\nsix\n"));
+        const qreal finalHeight = view.contentHeight();
+
+        QCOMPARE(notifications, 1);
+        QVERIFY(!selectionDuringNotification);
+        QVERIFY(finalHeight > firstHeight);
+        QCOMPARE(heightDuringNotification, finalHeight);
     }
 
     void renderedViewFollowsLiveTheme() {

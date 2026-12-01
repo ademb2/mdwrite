@@ -31,10 +31,6 @@ class MarkdownView : public QQuickPaintedItem {
     Q_PROPERTY(qreal columnWidth READ columnWidth WRITE setColumnWidth NOTIFY columnWidthChanged)
     Q_PROPERTY(qreal topMargin READ topMargin WRITE setTopMargin NOTIFY topMarginChanged)
     Q_PROPERTY(qreal contentHeight READ contentHeight NOTIFY contentHeightChanged)
-    // How many times the Markdown has been parsed. Layout, styling and theme
-    // changes reuse the parse, so this only moves when the text or its base
-    // URL really changes.
-    Q_PROPERTY(int parseCount READ parseCount NOTIFY parseCountChanged)
     Q_PROPERTY(qreal scrollY READ scrollY WRITE setScrollY NOTIFY scrollYChanged)
     Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
 
@@ -71,21 +67,17 @@ public:
     void setColumnWidth(qreal width);
     qreal topMargin() const { return m_topMargin; }
     void setTopMargin(qreal margin);
-    qreal contentHeight() {
+    qreal contentHeight() const {
         const bool wasReading = m_readingContentHeight;
         m_readingContentHeight = true;
         ensureUpToDate();
         m_readingContentHeight = wasReading;
         return m_contentHeight;
     }
-    int parseCount() {
-        ensureUpToDate();
-        return m_parseCount;
-    }
     qreal scrollY() const { return m_scrollY; }
     void setScrollY(qreal y);
 
-    bool hasSelection() {
+    bool hasSelection() const {
         ensureUpToDate();
         return m_selectionCursor.hasSelection();
     }
@@ -110,7 +102,6 @@ signals:
     void columnWidthChanged();
     void topMarginChanged();
     void contentHeightChanged();
-    void parseCountChanged();
     void scrollYChanged();
     void selectionChanged();
 
@@ -118,14 +109,24 @@ protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
+    friend class MdwriteTest;
+
+    // How many times the Markdown has been parsed. Layout, styling and theme
+    // changes reuse the parse, so this only moves when the text or its base
+    // URL really changes. Tests read it without widening the public API.
+    int parseCountForTest() const {
+        ensureUpToDate();
+        return m_parseCount;
+    }
+
     QFont documentFont() const;
-    int positionAt(qreal x, qreal y);
+    int positionAt(qreal x, qreal y) const;
     void scheduleRebuild();
     void flushRebuild();
-    void ensureUpToDate();
-    void updateContentHeight();
+    void ensureUpToDate() const;
+    void updateContentHeight() const;
     void notifyContentHeightChanged();
-    void styleDocument();
+    void styleDocument() const;
 
     QString m_text;
     QUrl m_baseUrl;
@@ -140,21 +141,22 @@ private:
     QColor m_selectionTextColor;
     qreal m_columnWidth = 640;
     qreal m_topMargin = 42;
-    qreal m_contentHeight = 0;
+    mutable qreal m_contentHeight = 0;
     qreal m_scrollY = 0;
-    int m_parseCount = 0;
-    QTextDocument m_document;
-    QTextCursor m_selectionCursor;
+    mutable int m_parseCount = 0;
+    mutable QTextDocument m_document;
+    mutable QTextCursor m_selectionCursor;
     int m_selectionAnchor = 0;
     // Each stage of a rebuild is independent: parsing replaces the document,
     // styling repaints its formats, and layout only changes the width and
     // margins. Coalescing them means a burst of property changes does the
-    // least work the final state needs.
-    bool m_markdownDirty = false;
-    bool m_styleDirty = false;
-    bool m_layoutDirty = false;
+    // least work the final state needs. The flags and document are mutable so
+    // const getters can flush the pending rebuild before answering.
+    mutable bool m_markdownDirty = false;
+    mutable bool m_styleDirty = false;
+    mutable bool m_layoutDirty = false;
     bool m_rebuildQueued = false;
-    bool m_contentHeightNotifyPending = false;
-    bool m_readingContentHeight = false;
-    bool m_rebuilding = false;
+    mutable bool m_contentHeightNotifyPending = false;
+    mutable bool m_readingContentHeight = false;
+    mutable bool m_rebuilding = false;
 };

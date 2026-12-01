@@ -57,9 +57,9 @@ ApplicationWindow {
     property bool awaitingPendingSave: false
     property int lastWindowVisibility: Window.Windowed
 
-    onVisibilityChanged: function() {
-        if (win.visibility !== Window.Hidden && win.visibility !== Window.Minimized)
-            win.lastWindowVisibility = win.visibility;
+    onVisibilityChanged: {
+        if (visibility !== Window.Hidden && visibility !== Window.Minimized)
+            lastWindowVisibility = visibility;
     }
 
     Material.theme: darkMode ? Material.Dark : Material.Light
