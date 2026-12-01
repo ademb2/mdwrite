@@ -39,12 +39,12 @@ ApplicationWindow {
         Math.max(0, width - 48))
     property bool closeConfirmed: false
     // Edit shows the Markdown source; view shows it rendered (tables,
-    // headings, images). Opening a file starts in edit so the writer can type
-    // immediately; view is opt-in.
+    // headings, images). Existing filled files open in view so they can be
+    // read immediately; new windows and empty files open in edit.
     property bool editMode: true
     // The file whose onFileOpened has already run, so a reload of that file
-    // can keep the mode the writer chose while a newly opened file starts in
-    // edit.
+    // can keep the mode and scroll position the writer chose while a newly
+    // opened file starts as a rendered page at the top.
     property string openedFileUrl: ""
     property bool searchOpen: false
     property bool searchUpdating: false
@@ -114,11 +114,25 @@ ApplicationWindow {
             : Window.FullScreen;
     }
 
+    // Keep the reader inside the rendered page after its height changes. A
+    // reload rebuilds the document lazily, so the Flickable can still hold the
+    // old height when the file arrives; its onContentHeightChanged handler
+    // clamps again once the new height lands.
+    function clampViewScroll() {
+        var maxY = Math.max(0, viewFlick.contentHeight - viewFlick.height);
+        if (viewFlick.contentY > maxY)
+            viewFlick.contentY = maxY;
+    }
+
     // Switch between the source editor and the rendered view, keeping the
     // reader roughly where they were. The rendered view paints only what its
     // Flickable shows, so this stays cheap for long documents.
     function setEditMode(edit) {
         edit = !!edit;
+        // Search acts on the editor, which view mode hides, so its bar must
+        // not stay open over the rendered document.
+        if (!edit && win.searchOpen)
+            win.closeSearch();
         if (editMode === edit)
             return;
 
@@ -135,10 +149,6 @@ ApplicationWindow {
                     editor.forceActiveFocus();
             });
         } else {
-            // Search acts on the editor, which view mode hides, so its bar
-            // must not stay open over the rendered document.
-            if (win.searchOpen)
-                win.closeSearch();
             var editSpan = Math.max(0, editorFlick.contentHeight - editorFlick.height);
             var editRatio = editSpan > 0 ? editorFlick.contentY / editSpan : 0;
             editMode = false;
@@ -395,7 +405,8 @@ ApplicationWindow {
             const text = backend.documentText();
             const fileUrl = backend.fileUrl.toString();
             // A reload of the file already on screen keeps the reader in the
-            // mode they chose; a different file opens ready to write.
+            // mode and place they chose; a different file opens as a rendered
+            // page at the top.
             const reloading = win.openedFileUrl === fileUrl;
             win.openedFileUrl = fileUrl;
             editor.cursorPosition = 0;
@@ -403,9 +414,20 @@ ApplicationWindow {
             // An empty file is a place to start writing, never a rendered
             // page. Files named on the command line that do not exist yet
             // never reach here and stay in edit.
-            if (!reloading || text.trim().length === 0)
+            if (text.trim().length === 0) {
                 win.setEditMode(true);
-            viewFlick.contentY = 0;
+                viewFlick.contentY = 0;
+            } else if (reloading) {
+                // Keep the writer's mode and, in view mode, their place in
+                // the document. A shorter document clamps when its rebuilt
+                // height reaches the Flickable instead of jumping to the top.
+                if (!win.editMode)
+                    win.clampViewScroll();
+            } else {
+                // A newly opened filled file is a page to read.
+                win.setEditMode(false);
+                viewFlick.contentY = 0;
+            }
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;
                 win.updateSearch(false);
@@ -1221,6 +1243,9 @@ ApplicationWindow {
             contentWidth: width
             contentHeight: Math.max(height, markdownView.contentHeight)
             boundsBehavior: Flickable.StopAtBounds
+            // The rendered document rebuilds asynchronously, so the new
+            // height may arrive after the reload. Clamp as soon as it does.
+            onContentHeightChanged: if (!win.editMode) win.clampViewScroll()
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
             }
