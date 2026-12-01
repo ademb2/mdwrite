@@ -408,8 +408,8 @@ void Backend::open(const QUrl &url) {
         return;
     }
     const DecodedFile decoded = decodeFileContents(raw);
-    // The rendered view resolves images against the new file's folder before
-    // the document arrives, and observers of fileOpened() see the new URL.
+    // The URL names the file whose text follows, so the view can resolve
+    // relative links and images as soon as the new text arrives.
     setFileUrl(url);
     loadDocumentText(decoded.text);
     emit fileOpened();
